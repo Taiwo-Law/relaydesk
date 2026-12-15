@@ -26,19 +26,40 @@ def close_db(error=None):
         db.close()
 
 
+
 def init_db():
     db = get_db()
 
-    db.execute("""
-        CREATE TABLE IF NOT EXISTS tickets (
-            id TEXT PRIMARY KEY NOT NULL,
-            title TEXT NOT NULL,
-            description TEXT NOT NULL,
-            status TEXT NOT NULL DEFAULT 'open'
-        )
-    """)
+    with db:
+        db.execute("BEGIN IMMEDIATE")
 
-    db.commit()
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS tickets (
+                id TEXT PRIMARY KEY NOT NULL,
+                title TEXT NOT NULL,
+                description TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'open'
+            )
+        """)
+
+        columns = {
+            row["name"]
+            for row in db.execute(
+                "PRAGMA table_info(tickets)"
+            ).fetchall()
+        }
+
+        # Migration: add ticket priority if it does not exist
+        if "priority" not in columns:
+            db.execute("""
+                ALTER TABLE tickets
+                ADD COLUMN priority TEXT NOT NULL DEFAULT 'medium'
+                CHECK (
+                    priority IN (
+                        'low', 'medium', 'high', 'critical'
+                    )
+                )
+            """)
 
 
 def create_app(test_config=None):
@@ -92,6 +113,15 @@ def create_app(test_config=None):
 
         title = data.get("title")
         description = data.get("description")
+        priority = data.get("priority", "medium")
+
+        if (
+            not isinstance(priority, str)
+            or priority not in {"low", "medium", "high", "critical"}
+        ):
+            return jsonify({
+                "error": "Invalid ticket priority"
+            }), 400
 
         if (
             not isinstance(title, str)
@@ -116,23 +146,24 @@ def create_app(test_config=None):
             "title": title.strip(),
             "description": description.strip(),
             "status": "open",
+            "priority": priority,
         }
 
         db = get_db()
 
         db.execute(
             """
-            INSERT INTO tickets (id, title, description, status)
-            VALUES (?, ?, ?, ?)
+            INSERT INTO tickets (id, title, description, status, priority)
+            VALUES (?, ?, ?, ?, ?)
             """,
             (
                 ticket["id"],
                 ticket["title"],
                 ticket["description"],
                 ticket["status"],
+                ticket["priority"],
             ),
         )
-
         db.commit()
 
         return jsonify(ticket), 201, {
@@ -145,7 +176,7 @@ def create_app(test_config=None):
 
         rows = db.execute(
             """
-            SELECT id, title, description, status
+            SELECT id, title, description, status, priority, priority
             FROM tickets
             ORDER BY rowid
             """
@@ -164,7 +195,7 @@ def create_app(test_config=None):
 
         ticket = db.execute(
             """
-            SELECT id, title, description, status
+            SELECT id, title, description, status, priority, priority
             FROM tickets
             WHERE id = ?
             """,
@@ -211,7 +242,7 @@ def create_app(test_config=None):
 
             ticket = db.execute(
                 """
-                SELECT id, title, description, status
+                SELECT id, title, description, status, priority, priority
                 FROM tickets
                 WHERE id = ?
                 """,
@@ -246,6 +277,55 @@ def create_app(test_config=None):
             updated_ticket["status"] = new_status
 
         return jsonify(updated_ticket), 200
+
+    @application.patch("/api/tickets/<ticket_id>/priority")
+    def update_ticket_priority(ticket_id):
+        data = request.get_json(silent=True)
+
+        if not isinstance(data, dict):
+            return jsonify({
+                "error": "A JSON object is required"
+            }), 400
+
+        priority = data.get("priority")
+
+        if (
+            not isinstance(priority, str)
+            or priority not in {"low", "medium", "high", "critical"}
+        ):
+            return jsonify({
+                "error": "Invalid ticket priority"
+            }), 400
+
+        db = get_db()
+
+        with db:
+            result = db.execute(
+                """
+                UPDATE tickets
+                SET priority = ?
+                WHERE id = ?
+                """,
+                (priority, ticket_id),
+            )
+
+            if result.rowcount == 0:
+                return jsonify({
+                    "error": "Ticket not found"
+                }), 404
+
+            ticket = db.execute(
+                """
+                SELECT id, title, description, status, priority
+                FROM tickets
+                WHERE id = ?
+                """,
+                (ticket_id,),
+            ).fetchone()
+
+        return jsonify(dict(ticket)), 200
+
+
 
     return application
 

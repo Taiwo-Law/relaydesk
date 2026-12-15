@@ -1,4 +1,4 @@
-
+import sqlite3
 import pytest
 
 from app import create_app, init_db
@@ -303,3 +303,292 @@ def test_status_persistence(app, client):
 
     assert response.status_code == 200
     assert response.get_json()["status"] == "in_progress"
+
+
+def test_default_ticket_priority(client):
+    response = client.post(
+        "/api/tickets",
+        json={
+            "title": "Printer issue",
+            "description": "Printer not responding",
+        },
+    )
+
+    assert response.status_code == 201
+    assert response.get_json()["priority"] == "medium"
+
+
+def test_valid_ticket_priorities(client):
+    for priority in ["low", "medium", "high", "critical"]:
+        response = client.post(
+            "/api/tickets",
+            json={
+                "title": "Support request",
+                "description": "Testing ticket priority",
+                "priority": priority,
+            },
+        )
+
+        assert response.status_code == 201
+
+        ticket = response.get_json()
+        assert ticket["priority"] == priority
+
+        stored = client.get(f"/api/tickets/{ticket['id']}")
+
+        assert stored.status_code == 200
+        assert stored.get_json()["priority"] == priority
+
+
+def test_invalid_ticket_priority(client):
+    for priority in ["urgent", "", 123, None, [], {}]:
+        response = client.post(
+            "/api/tickets",
+            json={
+                "title": "Support request",
+                "description": "Testing invalid priority",
+                "priority": priority,
+            },
+        )
+
+        assert response.status_code == 400
+        assert response.get_json()["error"] == "Invalid ticket priority"
+
+    assert client.get("/api/tickets").get_json()["count"] == 0
+
+
+def test_priority_preserved_during_status_update(client):
+    response = client.post(
+        "/api/tickets",
+        json={
+            "title": "Server outage",
+            "description": "Production server unavailable",
+            "priority": "critical",
+        },
+    )
+
+    assert response.status_code == 201
+    ticket_id = response.get_json()["id"]
+
+    updated = client.patch(
+        f"/api/tickets/{ticket_id}/status",
+        json={"status": "in_progress"},
+    )
+
+    assert updated.status_code == 200
+    assert updated.get_json()["status"] == "in_progress"
+    assert updated.get_json()["priority"] == "critical"
+
+    stored = client.get(f"/api/tickets/{ticket_id}")
+
+    assert stored.get_json()["priority"] == "critical"
+
+
+def test_priority_schema_migration(tmp_path):
+    database = tmp_path / "legacy.db"
+
+    db = sqlite3.connect(database)
+
+    try:
+        db.execute("""
+            CREATE TABLE tickets (
+                id TEXT PRIMARY KEY NOT NULL,
+                title TEXT NOT NULL,
+                description TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'open'
+            )
+        """)
+
+        db.execute(
+            """
+            INSERT INTO tickets (id, title, description, status)
+            VALUES (?, ?, ?, ?)
+            """,
+            (
+                "legacy-ticket",
+                "Existing ticket",
+                "Created before migration",
+                "open",
+            ),
+        )
+
+        db.commit()
+    finally:
+        db.close()
+
+    application = create_app({
+        "TESTING": True,
+        "DATABASE": str(database),
+    })
+
+    with application.app_context():
+        init_db()
+        init_db()
+
+    client = application.test_client()
+
+    response = client.get("/api/tickets/legacy-ticket")
+
+    assert response.status_code == 200
+    assert response.get_json() == {
+        "id": "legacy-ticket",
+        "title": "Existing ticket",
+        "description": "Created before migration",
+        "status": "open",
+        "priority": "medium",
+    }
+
+    assert client.get("/api/tickets").get_json()["count"] == 1
+
+def test_ticket_priority_update(client):
+    created = client.post(
+        "/api/tickets",
+        json={
+            "title": "Network issue",
+            "description": "Unstable internet connection",
+        },
+    )
+
+    assert created.status_code == 201
+    ticket = created.get_json()
+    ticket_id = ticket["id"]
+
+    for priority in ["high", "critical", "low", "medium"]:
+        response = client.patch(
+            f"/api/tickets/{ticket_id}/priority",
+            json={"priority": priority},
+        )
+
+        assert response.status_code == 200
+
+        expected = {**ticket, "priority": priority}
+        assert response.get_json() == expected
+
+        stored = client.get(f"/api/tickets/{ticket_id}")
+
+        assert stored.status_code == 200
+        assert stored.get_json() == expected
+
+
+def test_invalid_priority_update(client):
+    created = client.post(
+        "/api/tickets",
+        json={
+            "title": "Printer issue",
+            "description": "Printer unavailable",
+        },
+    )
+
+    assert created.status_code == 201
+    ticket_id = created.get_json()["id"]
+
+    for priority in ["urgent", "", 123, None, [], {}]:
+        response = client.patch(
+            f"/api/tickets/{ticket_id}/priority",
+            json={"priority": priority},
+        )
+
+        assert response.status_code == 400
+        assert response.get_json()["error"] == "Invalid ticket priority"
+
+    stored = client.get(f"/api/tickets/{ticket_id}")
+
+    assert stored.status_code == 200
+    assert stored.get_json()["priority"] == "medium"
+
+
+def test_priority_update_invalid_request(client):
+    created = client.post(
+        "/api/tickets",
+        json={
+            "title": "Email issue",
+            "description": "Email service unavailable",
+        },
+    )
+
+    assert created.status_code == 201
+    ticket_id = created.get_json()["id"]
+
+    response = client.patch(
+        f"/api/tickets/{ticket_id}/priority",
+        json=["critical"],
+    )
+
+    assert response.status_code == 400
+    assert response.get_json()["error"] == "A JSON object is required"
+
+    response = client.patch(
+        f"/api/tickets/{ticket_id}/priority",
+        json={},
+    )
+
+    assert response.status_code == 400
+
+    stored = client.get(f"/api/tickets/{ticket_id}")
+    assert stored.get_json()["priority"] == "medium"
+
+
+def test_priority_update_ticket_not_found(client):
+    response = client.patch(
+        "/api/tickets/nonexistent-ticket/priority",
+        json={"priority": "high"},
+    )
+
+    assert response.status_code == 404
+    assert response.get_json() == {
+        "error": "Ticket not found"
+    }
+
+
+def test_repeat_ticket_priority(client):
+    created = client.post(
+        "/api/tickets",
+        json={
+            "title": "Laptop issue",
+            "description": "Laptop running slowly",
+            "priority": "high",
+        },
+    )
+
+    assert created.status_code == 201
+    ticket = created.get_json()
+
+    response = client.patch(
+        f"/api/tickets/{ticket['id']}/priority",
+        json={"priority": "high"},
+    )
+
+    assert response.status_code == 200
+    assert response.get_json() == ticket
+
+
+def test_priority_update_persistence(app, client):
+    created = client.post(
+        "/api/tickets",
+        json={
+            "title": "Server issue",
+            "description": "Server is unreachable",
+        },
+    )
+
+    assert created.status_code == 201
+    ticket_id = created.get_json()["id"]
+
+    response = client.patch(
+        f"/api/tickets/{ticket_id}/priority",
+        json={"priority": "critical"},
+    )
+
+    assert response.status_code == 200
+
+    restarted_app = create_app({
+        "TESTING": True,
+        "DATABASE": app.config["DATABASE"],
+    })
+
+    response = restarted_app.test_client().get(
+        f"/api/tickets/{ticket_id}"
+    )
+
+    assert response.status_code == 200
+    assert response.get_json()["priority"] == "critical"
