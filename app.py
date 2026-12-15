@@ -178,6 +178,75 @@ def create_app(test_config=None):
 
         return jsonify(dict(ticket))
 
+    @application.patch("/api/tickets/<ticket_id>/status")
+    def update_ticket_status(ticket_id):
+        data = request.get_json(silent=True)
+
+        if not isinstance(data, dict):
+            return jsonify({
+                "error": "A JSON object is required"
+            }), 400
+
+        new_status = data.get("status")
+
+        allowed_transitions = {
+            "open": {"in_progress"},
+            "in_progress": {"resolved"},
+            "resolved": {"closed"},
+            "closed": set(),
+        }
+
+        if (
+            not isinstance(new_status, str)
+            or new_status not in allowed_transitions
+        ):
+            return jsonify({
+                "error": "Invalid ticket status"
+            }), 400
+
+        db = get_db()
+
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+
+            ticket = db.execute(
+                """
+                SELECT id, title, description, status
+                FROM tickets
+                WHERE id = ?
+                """,
+                (ticket_id,),
+            ).fetchone()
+
+            if ticket is None:
+                return jsonify({
+                    "error": "Ticket not found"
+                }), 404
+
+            current_status = ticket["status"]
+
+            if (
+                new_status != current_status
+                and new_status not in allowed_transitions[current_status]
+            ):
+                return jsonify({
+                    "error": "Invalid status transition"
+                }), 409
+
+            db.execute(
+                """
+                UPDATE tickets
+                SET status = ?
+                WHERE id = ?
+                """,
+                (new_status, ticket_id),
+            )
+
+            updated_ticket = dict(ticket)
+            updated_ticket["status"] = new_status
+
+        return jsonify(updated_ticket), 200
+
     return application
 
 

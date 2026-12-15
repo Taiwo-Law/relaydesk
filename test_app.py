@@ -161,3 +161,145 @@ def test_ticket_persistence(app, client):
 
     assert response.status_code == 200
     assert response.get_json() == ticket
+
+
+def test_ticket_status_lifecycle(client):
+    created = client.post(
+        "/api/tickets",
+        json={
+            "title": "Network outage",
+            "description": "Internet connection unavailable",
+        },
+    )
+
+    assert created.status_code == 201
+
+    ticket_id = created.get_json()["id"]
+
+    for status in ["in_progress", "resolved", "closed"]:
+        response = client.patch(
+            f"/api/tickets/{ticket_id}/status",
+            json={"status": status},
+        )
+
+        assert response.status_code == 200
+        assert response.get_json()["status"] == status
+
+        stored = client.get(f"/api/tickets/{ticket_id}")
+
+        assert stored.status_code == 200
+        assert stored.get_json()["status"] == status
+
+
+def test_invalid_ticket_status(client):
+    created = client.post(
+        "/api/tickets",
+        json={
+            "title": "Printer issue",
+            "description": "Printer not responding",
+        },
+    )
+
+    assert created.status_code == 201
+    ticket_id = created.get_json()["id"]
+
+    for status in ["invalid", "", 123, None]:
+        response = client.patch(
+            f"/api/tickets/{ticket_id}/status",
+            json={"status": status},
+        )
+
+        assert response.status_code == 400
+        assert "error" in response.get_json()
+
+    stored = client.get(f"/api/tickets/{ticket_id}")
+    assert stored.get_json()["status"] == "open"
+
+
+def test_invalid_status_transition(client):
+    created = client.post(
+        "/api/tickets",
+        json={
+            "title": "Laptop issue",
+            "description": "Laptop will not start",
+        },
+    )
+
+    assert created.status_code == 201
+    ticket_id = created.get_json()["id"]
+
+    response = client.patch(
+        f"/api/tickets/{ticket_id}/status",
+        json={"status": "closed"},
+    )
+
+    assert response.status_code == 409
+
+    stored = client.get(f"/api/tickets/{ticket_id}")
+
+    assert stored.get_json()["status"] == "open"
+
+
+def test_status_update_ticket_not_found(client):
+    response = client.patch(
+        "/api/tickets/nonexistent-ticket/status",
+        json={"status": "in_progress"},
+    )
+
+    assert response.status_code == 404
+    assert response.get_json() == {
+        "error": "Ticket not found"
+    }
+
+
+def test_repeat_ticket_status(client):
+    created = client.post(
+        "/api/tickets",
+        json={
+            "title": "Email issue",
+            "description": "Unable to send email",
+        },
+    )
+
+    assert created.status_code == 201
+    ticket_id = created.get_json()["id"]
+
+    response = client.patch(
+        f"/api/tickets/{ticket_id}/status",
+        json={"status": "open"},
+    )
+
+    assert response.status_code == 200
+    assert response.get_json()["status"] == "open"
+
+
+def test_status_persistence(app, client):
+    created = client.post(
+        "/api/tickets",
+        json={
+            "title": "Database issue",
+            "description": "Database connection unavailable",
+        },
+    )
+
+    assert created.status_code == 201
+    ticket_id = created.get_json()["id"]
+
+    response = client.patch(
+        f"/api/tickets/{ticket_id}/status",
+        json={"status": "in_progress"},
+    )
+
+    assert response.status_code == 200
+
+    restarted_app = create_app({
+        "TESTING": True,
+        "DATABASE": app.config["DATABASE"],
+    })
+
+    response = restarted_app.test_client().get(
+        f"/api/tickets/{ticket_id}"
+    )
+
+    assert response.status_code == 200
+    assert response.get_json()["status"] == "in_progress"
