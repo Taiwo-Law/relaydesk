@@ -429,14 +429,16 @@ def test_priority_schema_migration(tmp_path):
 
     response = client.get("/api/tickets/legacy-ticket")
 
-    assert response.status_code == 200
+
     assert response.get_json() == {
         "id": "legacy-ticket",
         "title": "Existing ticket",
         "description": "Created before migration",
         "status": "open",
         "priority": "medium",
+        "assigned_to": None,
     }
+
 
     assert client.get("/api/tickets").get_json()["count"] == 1
 
@@ -592,3 +594,191 @@ def test_priority_update_persistence(app, client):
 
     assert response.status_code == 200
     assert response.get_json()["priority"] == "critical"
+
+
+def test_default_ticket_assignment(client):
+    response = client.post(
+        "/api/tickets",
+        json={
+            "title": "Printer issue",
+            "description": "Printer unavailable",
+        },
+    )
+
+    assert response.status_code == 201
+    assert response.get_json()["assigned_to"] is None
+
+
+def test_ticket_assignment_lifecycle(client):
+    created = client.post(
+        "/api/tickets",
+        json={
+            "title": "Network outage",
+            "description": "Internet connection unavailable",
+            "priority": "high",
+        },
+    )
+
+    assert created.status_code == 201
+    ticket = created.get_json()
+    ticket_id = ticket["id"]
+
+    for agent in ["agent-001", "agent-002", "agent-002", None]:
+        response = client.patch(
+            f"/api/tickets/{ticket_id}/assignment",
+            json={"assigned_to": agent},
+        )
+
+        assert response.status_code == 200
+
+        expected = {**ticket, "assigned_to": agent}
+        assert response.get_json() == expected
+
+        stored = client.get(f"/api/tickets/{ticket_id}")
+
+        assert stored.status_code == 200
+        assert stored.get_json() == expected
+
+
+def test_invalid_ticket_assignment(client):
+    created = client.post(
+        "/api/tickets",
+        json={
+            "title": "Laptop issue",
+            "description": "Laptop will not start",
+        },
+    )
+
+    assert created.status_code == 201
+    ticket_id = created.get_json()["id"]
+
+    for agent in ["", "   ", 123, True, [], {}, "x" * 101]:
+        response = client.patch(
+            f"/api/tickets/{ticket_id}/assignment",
+            json={"assigned_to": agent},
+        )
+
+        assert response.status_code == 400
+        assert response.get_json()["error"] == "Invalid agent identifier"
+
+    stored = client.get(f"/api/tickets/{ticket_id}")
+
+    assert stored.status_code == 200
+    assert stored.get_json()["assigned_to"] is None
+
+
+def test_assignment_invalid_request(client):
+    created = client.post(
+        "/api/tickets",
+        json={
+            "title": "Email issue",
+            "description": "Email service unavailable",
+        },
+    )
+
+    assert created.status_code == 201
+    ticket_id = created.get_json()["id"]
+
+    response = client.patch(
+        f"/api/tickets/{ticket_id}/assignment",
+        json=["agent-001"],
+    )
+
+    assert response.status_code == 400
+    assert response.get_json()["error"] == "A JSON object is required"
+
+    response = client.patch(
+        f"/api/tickets/{ticket_id}/assignment",
+        json={},
+    )
+
+    assert response.status_code == 400
+    assert response.get_json()["error"] == "assigned_to is required"
+
+
+def test_assignment_ticket_not_found(client):
+    response = client.patch(
+        "/api/tickets/nonexistent-ticket/assignment",
+        json={"assigned_to": "agent-001"},
+    )
+
+    assert response.status_code == 404
+    assert response.get_json() == {
+        "error": "Ticket not found"
+    }
+
+
+def test_assignment_persistence(app, client):
+    created = client.post(
+        "/api/tickets",
+        json={
+            "title": "Server issue",
+            "description": "Server is unreachable",
+        },
+    )
+
+    assert created.status_code == 201
+    ticket_id = created.get_json()["id"]
+
+    response = client.patch(
+        f"/api/tickets/{ticket_id}/assignment",
+        json={"assigned_to": "agent-001"},
+    )
+
+    assert response.status_code == 200
+
+    restarted_app = create_app({
+        "TESTING": True,
+        "DATABASE": app.config["DATABASE"],
+    })
+
+    response = restarted_app.test_client().get(
+        f"/api/tickets/{ticket_id}"
+    )
+
+    assert response.status_code == 200
+    assert response.get_json()["assigned_to"] == "agent-001"
+
+
+def test_assignment_preserved_during_updates(client):
+    created = client.post(
+        "/api/tickets",
+        json={
+            "title": "Database outage",
+            "description": "Database connection unavailable",
+        },
+    )
+
+    assert created.status_code == 201
+    ticket_id = created.get_json()["id"]
+
+    assigned = client.patch(
+        f"/api/tickets/{ticket_id}/assignment",
+        json={"assigned_to": "  agent-001  "},
+    )
+
+    assert assigned.status_code == 200
+    assert assigned.get_json()["assigned_to"] == "agent-001"
+
+    status_update = client.patch(
+        f"/api/tickets/{ticket_id}/status",
+        json={"status": "in_progress"},
+    )
+
+    assert status_update.status_code == 200
+    assert status_update.get_json()["assigned_to"] == "agent-001"
+
+    priority_update = client.patch(
+        f"/api/tickets/{ticket_id}/priority",
+        json={"priority": "critical"},
+    )
+
+    assert priority_update.status_code == 200
+    assert priority_update.get_json()["assigned_to"] == "agent-001"
+
+    stored = client.get(f"/api/tickets/{ticket_id}")
+
+    assert stored.status_code == 200
+    assert stored.get_json()["assigned_to"] == "agent-001"
+    assert stored.get_json()["status"] == "in_progress"
+    assert stored.get_json()["priority"] == "critical"

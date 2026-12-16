@@ -62,6 +62,19 @@ def init_db():
             """)
 
 
+        # Migration: add ticket assignment if it does not exist
+        if "assigned_to" not in columns:
+            db.execute("""
+                ALTER TABLE tickets
+                ADD COLUMN assigned_to TEXT DEFAULT NULL
+                CHECK (
+                    assigned_to IS NULL
+                    OR length(trim(assigned_to)) BETWEEN 1 AND 100
+                )
+            """)
+
+
+
 def create_app(test_config=None):
     application = Flask(__name__)
 
@@ -147,14 +160,17 @@ def create_app(test_config=None):
             "description": description.strip(),
             "status": "open",
             "priority": priority,
+            "assigned_to": None,
         }
 
         db = get_db()
 
         db.execute(
             """
-            INSERT INTO tickets (id, title, description, status, priority)
-            VALUES (?, ?, ?, ?, ?)
+            INSERT INTO tickets (
+                id, title, description, status, priority, assigned_to
+            )
+            VALUES (?, ?, ?, ?, ?, ?)
             """,
             (
                 ticket["id"],
@@ -162,8 +178,10 @@ def create_app(test_config=None):
                 ticket["description"],
                 ticket["status"],
                 ticket["priority"],
+                ticket["assigned_to"],
             ),
         )
+
         db.commit()
 
         return jsonify(ticket), 201, {
@@ -176,7 +194,7 @@ def create_app(test_config=None):
 
         rows = db.execute(
             """
-            SELECT id, title, description, status, priority, priority
+            SELECT id, title, description, status, priority, assigned_to, priority
             FROM tickets
             ORDER BY rowid
             """
@@ -195,7 +213,7 @@ def create_app(test_config=None):
 
         ticket = db.execute(
             """
-            SELECT id, title, description, status, priority, priority
+            SELECT id, title, description, status, priority, assigned_to, priority
             FROM tickets
             WHERE id = ?
             """,
@@ -242,7 +260,7 @@ def create_app(test_config=None):
 
             ticket = db.execute(
                 """
-                SELECT id, title, description, status, priority, priority
+                SELECT id, title, description, status, priority, assigned_to, priority
                 FROM tickets
                 WHERE id = ?
                 """,
@@ -316,7 +334,7 @@ def create_app(test_config=None):
 
             ticket = db.execute(
                 """
-                SELECT id, title, description, status, priority
+                SELECT id, title, description, status, priority, assigned_to
                 FROM tickets
                 WHERE id = ?
                 """,
@@ -324,6 +342,65 @@ def create_app(test_config=None):
             ).fetchone()
 
         return jsonify(dict(ticket)), 200
+
+
+    @application.patch("/api/tickets/<ticket_id>/assignment")
+    def update_ticket_assignment(ticket_id):
+        data = request.get_json(silent=True)
+
+        if not isinstance(data, dict):
+            return jsonify({
+                "error": "A JSON object is required"
+            }), 400
+
+        if "assigned_to" not in data:
+            return jsonify({
+                "error": "assigned_to is required"
+            }), 400
+
+        assigned_to = data["assigned_to"]
+
+        if assigned_to is not None:
+            if (
+                not isinstance(assigned_to, str)
+                or not assigned_to.strip()
+                or len(assigned_to.strip()) > 100
+            ):
+                return jsonify({
+                    "error": "Invalid agent identifier"
+                }), 400
+
+            assigned_to = assigned_to.strip()
+
+        db = get_db()
+
+        with db:
+            result = db.execute(
+                """
+                UPDATE tickets
+                SET assigned_to = ?
+                WHERE id = ?
+                """,
+                (assigned_to, ticket_id),
+            )
+
+            if result.rowcount == 0:
+                return jsonify({
+                    "error": "Ticket not found"
+                }), 404
+
+            ticket = db.execute(
+                """
+                SELECT id, title, description, status,
+                       priority, assigned_to
+                FROM tickets
+                WHERE id = ?
+                """,
+                (ticket_id,),
+            ).fetchone()
+
+        return jsonify(dict(ticket)), 200
+
 
 
 
