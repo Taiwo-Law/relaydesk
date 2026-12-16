@@ -1,9 +1,13 @@
-
 import logging
 import os
+import re
 import sqlite3
 from pathlib import Path
 from uuid import uuid4
+
+import click
+from flask import Flask, jsonify, request, g, current_app
+from werkzeug.security import generate_password_hash, check_password_hash
 
 from flask import Flask, jsonify, request, g, current_app
 
@@ -73,6 +77,21 @@ def init_db():
                 )
             """)
 
+        # Create the user accounts table
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS users (
+                id TEXT PRIMARY KEY NOT NULL,
+                username TEXT NOT NULL COLLATE NOCASE UNIQUE,
+                password_hash TEXT NOT NULL,
+                role TEXT NOT NULL DEFAULT 'requester'
+                    CHECK (
+                        role IN ('requester', 'agent', 'admin')
+                    ),
+                is_active INTEGER NOT NULL DEFAULT 1
+                    CHECK (is_active IN (0, 1)),
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
 
 
 def create_app(test_config=None):
@@ -96,6 +115,69 @@ def create_app(test_config=None):
     def init_db_command():
         init_db()
         print("RelayDesk database initialized successfully.")
+
+
+    @application.cli.command("create-user")
+    @click.option("--username", required=True)
+    @click.option(
+        "--role",
+        type=click.Choice(["requester", "agent", "admin"]),
+        default="requester",
+        show_default=True,
+    )
+    def create_user_command(username, role):
+        username = username.strip().lower()
+
+        if not re.fullmatch(r"[a-z0-9_.-]{3,50}", username):
+            raise click.ClickException(
+                "Username must contain 3-50 valid characters."
+            )
+
+        password = click.prompt(
+            "Password",
+            hide_input=True,
+            confirmation_prompt=True,
+        )
+
+        if not 15 <= len(password) <= 128:
+            raise click.ClickException(
+                "Password must contain 15-128 characters."
+            )
+
+        password_hash = generate_password_hash(
+            password,
+            method="scrypt",
+        )
+
+        db = get_db()
+
+        with db:
+            result = db.execute(
+                """
+                INSERT INTO users (
+                    id, username, password_hash, role
+                )
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(username) DO NOTHING
+                """,
+                (
+                    str(uuid4()),
+                    username,
+                    password_hash,
+                    role,
+                ),
+            )
+
+            if result.rowcount == 0:
+                raise click.ClickException(
+                    "Username already exists."
+                )
+
+        click.echo(
+            f"User '{username}' created successfully "
+            f"with role '{role}'."
+        )
+
 
     log_level = os.getenv("LOG_LEVEL", "INFO").upper()
 

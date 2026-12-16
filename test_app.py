@@ -1,7 +1,8 @@
 import sqlite3
 import pytest
 
-from app import create_app, init_db
+from app import create_app, init_db, get_db
+from werkzeug.security import check_password_hash
 
 
 @pytest.fixture
@@ -782,3 +783,166 @@ def test_assignment_preserved_during_updates(client):
     assert stored.get_json()["assigned_to"] == "agent-001"
     assert stored.get_json()["status"] == "in_progress"
     assert stored.get_json()["priority"] == "critical"
+
+def test_create_user_account(app):
+    runner = app.test_cli_runner()
+    password = "relaydesk-test-password"
+
+    result = runner.invoke(
+        args=[
+            "create-user",
+            "--username", "test-admin",
+            "--role", "admin",
+        ],
+        input=f"{password}\n{password}\n",
+    )
+
+    assert result.exit_code == 0
+    assert "created successfully" in result.output
+    assert password not in result.output
+
+    with app.app_context():
+        user = get_db().execute(
+            "SELECT * FROM users WHERE username = ?",
+            ("test-admin",),
+        ).fetchone()
+
+        assert user is not None
+        assert user["role"] == "admin"
+        assert user["is_active"] == 1
+        assert user["password_hash"] != password
+        assert user["password_hash"].startswith("scrypt:")
+
+        assert check_password_hash(
+            user["password_hash"], password
+        )
+
+        assert not check_password_hash(
+            user["password_hash"], "incorrect-password"
+        )
+
+
+def test_default_user_role(app):
+    runner = app.test_cli_runner()
+    password = "relaydesk-test-password"
+
+    result = runner.invoke(
+        args=[
+            "create-user",
+            "--username", "test-requester",
+        ],
+        input=f"{password}\n{password}\n",
+    )
+
+    assert result.exit_code == 0
+
+    with app.app_context():
+        user = get_db().execute(
+            "SELECT role FROM users WHERE username = ?",
+            ("test-requester",),
+        ).fetchone()
+
+        assert user["role"] == "requester"
+
+
+def test_duplicate_username(app):
+    runner = app.test_cli_runner()
+    password = "relaydesk-test-password"
+
+    first = runner.invoke(
+        args=[
+            "create-user",
+            "--username", "test-agent",
+            "--role", "agent",
+        ],
+        input=f"{password}\n{password}\n",
+    )
+
+    assert first.exit_code == 0
+
+    duplicate = runner.invoke(
+        args=[
+            "create-user",
+            "--username", "TEST-AGENT",
+            "--role", "admin",
+        ],
+        input=f"{password}\n{password}\n",
+    )
+
+    assert duplicate.exit_code != 0
+    assert "Username already exists" in duplicate.output
+
+    with app.app_context():
+        users = get_db().execute(
+            "SELECT username, role FROM users"
+        ).fetchall()
+
+        assert len(users) == 1
+        assert users[0]["username"] == "test-agent"
+        assert users[0]["role"] == "agent"
+
+
+def test_invalid_username(app):
+    runner = app.test_cli_runner()
+
+    for username in ["ab", "invalid user", "x" * 51]:
+        result = runner.invoke(
+            args=[
+                "create-user",
+                "--username", username,
+            ]
+        )
+
+        assert result.exit_code != 0
+        assert "Username must contain" in result.output
+
+    with app.app_context():
+        count = get_db().execute(
+            "SELECT COUNT(*) FROM users"
+        ).fetchone()[0]
+
+        assert count == 0
+
+
+def test_invalid_password_length(app):
+    runner = app.test_cli_runner()
+
+    for password in ["x" * 14, "x" * 129]:
+        result = runner.invoke(
+            args=[
+                "create-user",
+                "--username", "test-user",
+            ],
+            input=f"{password}\n{password}\n",
+        )
+
+        assert result.exit_code != 0
+        assert "Password must contain" in result.output
+
+    with app.app_context():
+        count = get_db().execute(
+            "SELECT COUNT(*) FROM users"
+        ).fetchone()[0]
+
+        assert count == 0
+
+
+def test_invalid_user_role(app):
+    runner = app.test_cli_runner()
+
+    result = runner.invoke(
+        args=[
+            "create-user",
+            "--username", "test-user",
+            "--role", "superuser",
+        ]
+    )
+
+    assert result.exit_code != 0
+
+    with app.app_context():
+        count = get_db().execute(
+            "SELECT COUNT(*) FROM users"
+        ).fetchone()[0]
+
+        assert count == 0
