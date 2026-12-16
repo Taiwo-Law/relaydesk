@@ -1,3 +1,5 @@
+import hashlib
+import time
 import sqlite3
 import pytest
 
@@ -946,3 +948,486 @@ def test_invalid_user_role(app):
         ).fetchone()[0]
 
         assert count == 0
+
+@pytest.fixture
+def auth_user(app):
+    password = "relaydesk-test-password"
+
+    result = app.test_cli_runner().invoke(
+        args=[
+            "create-user",
+            "--username", "auth-agent",
+            "--role", "agent",
+        ],
+        input=f"{password}\n{password}\n",
+    )
+
+    assert result.exit_code == 0
+
+    return {
+        "username": "auth-agent",
+        "password": password,
+    }
+
+
+def test_successful_login(client, auth_user):
+    response = client.post(
+        "/api/auth/login",
+        json=auth_user,
+    )
+
+    assert response.status_code == 200
+
+    data = response.get_json()
+
+    assert data["access_token"]
+    assert data["token_type"] == "Bearer"
+    assert data["expires_in"] == 3600
+    assert data["user"]["username"] == "auth-agent"
+    assert data["user"]["role"] == "agent"
+    assert "id" in data["user"]
+    assert "password" not in data["user"]
+    assert "password_hash" not in data["user"]
+
+    assert response.headers["Cache-Control"] == "no-store"
+    assert response.headers["Pragma"] == "no-cache"
+
+
+def test_login_token_storage(app, client, auth_user):
+    before = int(time.time())
+
+    response = client.post(
+        "/api/auth/login",
+        json=auth_user,
+    )
+
+    assert response.status_code == 200
+
+    data = response.get_json()
+    access_token = data["access_token"]
+
+    expected_hash = hashlib.sha256(
+        access_token.encode("utf-8")
+    ).hexdigest()
+
+    with app.app_context():
+        token = get_db().execute(
+            "SELECT * FROM auth_tokens"
+        ).fetchone()
+
+        assert token is not None
+        assert token["token_hash"] == expected_hash
+        assert token["token_hash"] != access_token
+        assert token["user_id"] == data["user"]["id"]
+        assert token["created_at"] >= before
+        assert token["expires_at"] - token["created_at"] == 3600
+        assert token["revoked_at"] is None
+
+        user = get_db().execute(
+            "SELECT password_hash FROM users WHERE id = ?",
+            (token["user_id"],),
+        ).fetchone()
+
+        assert user["password_hash"] != auth_user["password"]
+        assert check_password_hash(
+            user["password_hash"],
+            auth_user["password"],
+        )
+
+
+def test_login_incorrect_password(app, client, auth_user):
+    response = client.post(
+        "/api/auth/login",
+        json={
+            "username": auth_user["username"],
+            "password": "incorrect-test-password",
+        },
+    )
+
+    assert response.status_code == 401
+    assert response.get_json() == {
+        "error": "Invalid credentials"
+    }
+
+    with app.app_context():
+        count = get_db().execute(
+            "SELECT COUNT(*) FROM auth_tokens"
+        ).fetchone()[0]
+
+        assert count == 0
+
+
+def test_login_unknown_user(app, client):
+    response = client.post(
+        "/api/auth/login",
+        json={
+            "username": "unknown-user",
+            "password": "relaydesk-test-password",
+        },
+    )
+
+    assert response.status_code == 401
+    assert response.get_json() == {
+        "error": "Invalid credentials"
+    }
+
+    with app.app_context():
+        count = get_db().execute(
+            "SELECT COUNT(*) FROM auth_tokens"
+        ).fetchone()[0]
+
+        assert count == 0
+
+
+def test_login_inactive_user(app, client, auth_user):
+    with app.app_context():
+        db = get_db()
+
+        db.execute(
+            "UPDATE users SET is_active = 0 WHERE username = ?",
+            (auth_user["username"],),
+        )
+
+        db.commit()
+
+    response = client.post(
+        "/api/auth/login",
+        json=auth_user,
+    )
+
+    assert response.status_code == 401
+    assert response.get_json() == {
+        "error": "Invalid credentials"
+    }
+
+    with app.app_context():
+        count = get_db().execute(
+            "SELECT COUNT(*) FROM auth_tokens"
+        ).fetchone()[0]
+
+        assert count == 0
+
+
+def test_login_invalid_request(client):
+    invalid_payloads = [
+        [],
+        {},
+        {"username": "auth-agent"},
+        {"password": "relaydesk-test-password"},
+        {"username": 123, "password": "test-password"},
+        {"username": "auth-agent", "password": 123},
+    ]
+
+    for payload in invalid_payloads:
+        response = client.post(
+            "/api/auth/login",
+            json=payload,
+        )
+
+        assert response.status_code == 400
+        assert "error" in response.get_json()
+
+
+def test_login_username_normalization(client, auth_user):
+    response = client.post(
+        "/api/auth/login",
+        json={
+            "username": "  AUTH-AGENT  ",
+            "password": auth_user["password"],
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.get_json()["user"]["username"] == "auth-agent"
+
+
+def test_login_generates_unique_tokens(app, client, auth_user):
+    first = client.post(
+        "/api/auth/login",
+        json=auth_user,
+    )
+
+    second = client.post(
+        "/api/auth/login",
+        json=auth_user,
+    )
+
+    assert first.status_code == 200
+    assert second.status_code == 200
+
+    assert (
+        first.get_json()["access_token"]
+        != second.get_json()["access_token"]
+    )
+
+    with app.app_context():
+        count = get_db().execute(
+            "SELECT COUNT(*) FROM auth_tokens"
+        ).fetchone()[0]
+
+        assert count == 2
+
+
+@pytest.fixture
+def auth_session(client, auth_user):
+    response = client.post(
+        "/api/auth/login",
+        json=auth_user,
+    )
+
+    assert response.status_code == 200
+
+    data = response.get_json()
+
+    return {
+        "token": data["access_token"],
+        "user": data["user"],
+        "headers": {
+            "Authorization": f"Bearer {data['access_token']}"
+        },
+    }
+
+
+def test_authenticated_user(client, auth_session):
+    response = client.get(
+        "/api/auth/me",
+        headers=auth_session["headers"],
+    )
+
+    assert response.status_code == 200
+    assert response.get_json()["user"] == auth_session["user"]
+    assert response.headers["Cache-Control"] == "no-store"
+
+
+def test_missing_bearer_token(client):
+    response = client.get("/api/auth/me")
+
+    assert response.status_code == 401
+    assert response.get_json() == {
+        "error": "Authentication required"
+    }
+    assert response.headers["WWW-Authenticate"] == "Bearer"
+
+
+def test_malformed_authorization_header(client):
+    invalid_headers = [
+        "",
+        "Bearer",
+        "Bearer invalid-token",
+        "Basic invalid-token",
+        "Bearer token extra",
+    ]
+
+    for authorization in invalid_headers:
+        response = client.get(
+            "/api/auth/me",
+            headers={"Authorization": authorization},
+        )
+
+        assert response.status_code == 401
+
+
+def test_unknown_bearer_token(client):
+    response = client.get(
+        "/api/auth/me",
+        headers={"Authorization": f"Bearer {'x' * 43}"},
+    )
+
+    assert response.status_code == 401
+    assert response.get_json() == {
+        "error": "Authentication required"
+    }
+
+
+def test_expired_bearer_token(app, client, auth_session):
+    token_hash = hashlib.sha256(
+        auth_session["token"].encode("utf-8")
+    ).hexdigest()
+
+    now = int(time.time())
+
+    with app.app_context():
+        db = get_db()
+
+        db.execute(
+            """
+            UPDATE auth_tokens
+            SET created_at = ?, expires_at = ?
+            WHERE token_hash = ?
+            """,
+            (now - 3600, now - 1, token_hash),
+        )
+
+        db.commit()
+
+    response = client.get(
+        "/api/auth/me",
+        headers=auth_session["headers"],
+    )
+
+    assert response.status_code == 401
+
+
+def test_revoked_bearer_token(app, client, auth_session):
+    token_hash = hashlib.sha256(
+        auth_session["token"].encode("utf-8")
+    ).hexdigest()
+
+    with app.app_context():
+        db = get_db()
+
+        db.execute(
+            """
+            UPDATE auth_tokens
+            SET revoked_at = ?
+            WHERE token_hash = ?
+            """,
+            (int(time.time()), token_hash),
+        )
+
+        db.commit()
+
+    response = client.get(
+        "/api/auth/me",
+        headers=auth_session["headers"],
+    )
+
+    assert response.status_code == 401
+
+
+def test_inactive_user_bearer_token(app, client, auth_session):
+    with app.app_context():
+        db = get_db()
+
+        db.execute(
+            "UPDATE users SET is_active = 0 WHERE id = ?",
+            (auth_session["user"]["id"],),
+        )
+
+        db.commit()
+
+    response = client.get(
+        "/api/auth/me",
+        headers=auth_session["headers"],
+    )
+
+    assert response.status_code == 401
+
+
+def test_bearer_token_persistence(app, auth_session):
+    restarted_app = create_app({
+        "TESTING": True,
+        "DATABASE": app.config["DATABASE"],
+    })
+
+    response = restarted_app.test_client().get(
+        "/api/auth/me",
+        headers=auth_session["headers"],
+    )
+
+    assert response.status_code == 200
+    assert response.get_json()["user"] == auth_session["user"]
+
+
+def test_successful_logout(client, auth_session):
+    response = client.post(
+        "/api/auth/logout",
+        headers=auth_session["headers"],
+    )
+
+    assert response.status_code == 204
+    assert response.data == b""
+
+    response = client.get(
+        "/api/auth/me",
+        headers=auth_session["headers"],
+    )
+
+    assert response.status_code == 401
+
+
+def test_logout_without_authentication(client):
+    response = client.post("/api/auth/logout")
+
+    assert response.status_code == 401
+
+
+def test_logout_revocation_storage(app, client, auth_session):
+    response = client.post(
+        "/api/auth/logout",
+        headers=auth_session["headers"],
+    )
+
+    assert response.status_code == 204
+
+    token_hash = hashlib.sha256(
+        auth_session["token"].encode("utf-8")
+    ).hexdigest()
+
+    with app.app_context():
+        token = get_db().execute(
+            """
+            SELECT revoked_at
+            FROM auth_tokens
+            WHERE token_hash = ?
+            """,
+            (token_hash,),
+        ).fetchone()
+
+        assert token["revoked_at"] is not None
+
+    restarted_app = create_app({
+        "TESTING": True,
+        "DATABASE": app.config["DATABASE"],
+    })
+
+    response = restarted_app.test_client().get(
+        "/api/auth/me",
+        headers=auth_session["headers"],
+    )
+
+    assert response.status_code == 401
+
+
+def test_logout_preserves_other_sessions(
+    client, auth_user, auth_session
+):
+    second = client.post(
+        "/api/auth/login",
+        json=auth_user,
+    )
+
+    assert second.status_code == 200
+
+    second_token = second.get_json()["access_token"]
+
+    response = client.post(
+        "/api/auth/logout",
+        headers=auth_session["headers"],
+    )
+
+    assert response.status_code == 204
+
+    response = client.get(
+        "/api/auth/me",
+        headers={
+            "Authorization": f"Bearer {second_token}"
+        },
+    )
+
+    assert response.status_code == 200
+
+
+def test_repeated_logout(client, auth_session):
+    first = client.post(
+        "/api/auth/logout",
+        headers=auth_session["headers"],
+    )
+
+    second = client.post(
+        "/api/auth/logout",
+        headers=auth_session["headers"],
+    )
+
+    assert first.status_code == 204
+    assert second.status_code == 401

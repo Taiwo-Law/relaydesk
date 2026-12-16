@@ -1,7 +1,12 @@
+
+import hashlib
 import logging
 import os
 import re
+import secrets
 import sqlite3
+import time
+from functools import wraps
 from pathlib import Path
 from uuid import uuid4
 
@@ -9,7 +14,12 @@ import click
 from flask import Flask, jsonify, request, g, current_app
 from werkzeug.security import generate_password_hash, check_password_hash
 
-from flask import Flask, jsonify, request, g, current_app
+TOKEN_LIFETIME_SECONDS = 3600
+
+DUMMY_PASSWORD_HASH = generate_password_hash(
+    secrets.token_urlsafe(32),
+    method="scrypt",
+)
 
 
 def get_db():
@@ -19,6 +29,7 @@ def get_db():
 
         g.db = sqlite3.connect(database, timeout=5)
         g.db.row_factory = sqlite3.Row
+        g.db.execute("PRAGMA foreign_keys = ON")
 
     return g.db
 
@@ -92,6 +103,102 @@ def init_db():
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             )
         """)
+
+
+        # Create the authentication tokens table
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS auth_tokens (
+                token_hash TEXT PRIMARY KEY NOT NULL,
+                user_id TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL,
+                revoked_at INTEGER DEFAULT NULL,
+                FOREIGN KEY (user_id)
+                    REFERENCES users(id)
+                    ON DELETE CASCADE,
+                CHECK (expires_at > created_at)
+            )
+        """)
+
+        db.execute("""
+            CREATE INDEX IF NOT EXISTS
+                idx_auth_tokens_user_id
+            ON auth_tokens(user_id)
+        """)
+
+        db.execute("""
+            CREATE INDEX IF NOT EXISTS
+                idx_auth_tokens_expires_at
+            ON auth_tokens(expires_at)
+        """)
+
+def unauthorized():
+    response = jsonify({
+        "error": "Authentication required"
+    })
+
+    response.headers["WWW-Authenticate"] = "Bearer"
+    response.headers["Cache-Control"] = "no-store"
+
+    return response, 401
+
+
+def require_auth(view):
+    @wraps(view)
+    def wrapped_view(*args, **kwargs):
+        authorization = request.headers.get(
+            "Authorization", ""
+        )
+
+        parts = authorization.split()
+
+        if (
+            len(parts) != 2
+            or parts[0].lower() != "bearer"
+        ):
+            return unauthorized()
+
+        access_token = parts[1]
+
+        if not re.fullmatch(
+            r"[A-Za-z0-9_-]{43}", access_token
+        ):
+            return unauthorized()
+
+        token_hash = hashlib.sha256(
+            access_token.encode("utf-8")
+        ).hexdigest()
+
+        db = get_db()
+
+        user = db.execute(
+            """
+            SELECT
+                users.id,
+                users.username,
+                users.role
+            FROM auth_tokens
+            JOIN users
+                ON auth_tokens.user_id = users.id
+            WHERE auth_tokens.token_hash = ?
+                AND auth_tokens.expires_at > ?
+                AND auth_tokens.revoked_at IS NULL
+                AND users.is_active = 1
+            """,
+            (token_hash, int(time.time())),
+        ).fetchone()
+
+        if user is None:
+            return unauthorized()
+
+        g.auth_user = dict(user)
+        g.auth_token_hash = token_hash
+
+        return view(*args, **kwargs)
+
+    return wrapped_view
+
+
 
 
 def create_app(test_config=None):
@@ -483,6 +590,138 @@ def create_app(test_config=None):
 
         return jsonify(dict(ticket)), 200
 
+
+    @application.post("/api/auth/login")
+    def login():
+        data = request.get_json(silent=True)
+
+        if not isinstance(data, dict):
+            return jsonify({
+                "error": "A JSON object is required"
+            }), 400
+
+        username = data.get("username")
+        password = data.get("password")
+
+        if (
+            not isinstance(username, str)
+            or not isinstance(password, str)
+        ):
+            return jsonify({
+                "error": "Username and password are required"
+            }), 400
+
+        username = username.strip().lower()
+
+        if (
+            not re.fullmatch(r"[a-z0-9_.-]{3,50}", username)
+            or not 15 <= len(password) <= 128
+        ):
+            return jsonify({
+                "error": "Invalid credentials"
+            }), 401
+
+        db = get_db()
+
+        user = db.execute(
+            """
+            SELECT id, username, password_hash, role, is_active
+            FROM users
+            WHERE username = ?
+            """,
+            (username,),
+        ).fetchone()
+
+        password_hash = (
+            user["password_hash"]
+            if user is not None
+            else DUMMY_PASSWORD_HASH
+        )
+
+        password_valid = check_password_hash(
+            password_hash, password
+        )
+
+        if (
+            user is None
+            or not password_valid
+            or not user["is_active"]
+        ):
+            return jsonify({
+                "error": "Invalid credentials"
+            }), 401
+
+        access_token = secrets.token_urlsafe(32)
+
+        token_hash = hashlib.sha256(
+            access_token.encode("utf-8")
+        ).hexdigest()
+
+        created_at = int(time.time())
+        expires_at = created_at + TOKEN_LIFETIME_SECONDS
+
+        with db:
+            db.execute(
+                """
+                INSERT INTO auth_tokens (
+                    token_hash, user_id, created_at, expires_at
+                )
+                VALUES (?, ?, ?, ?)
+                """,
+                (
+                    token_hash,
+                    user["id"],
+                    created_at,
+                    expires_at,
+                ),
+            )
+
+        response = jsonify({
+            "access_token": access_token,
+            "token_type": "Bearer",
+            "expires_in": TOKEN_LIFETIME_SECONDS,
+            "user": {
+                "id": user["id"],
+                "username": user["username"],
+                "role": user["role"],
+            },
+        })
+
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Pragma"] = "no-cache"
+
+        return response, 200
+
+    @application.get("/api/auth/me")
+    @require_auth
+    def current_user():
+        response = jsonify({
+            "user": g.auth_user
+        })
+
+        response.headers["Cache-Control"] = "no-store"
+
+        return response, 200
+
+    @application.post("/api/auth/logout")
+    @require_auth
+    def logout():
+        db = get_db()
+
+        with db:
+            db.execute(
+                """
+                UPDATE auth_tokens
+                SET revoked_at = ?
+                WHERE token_hash = ?
+                    AND revoked_at IS NULL
+                """,
+                (int(time.time()), g.auth_token_hash),
+            )
+
+        return "", 204, {
+            "Cache-Control": "no-store"
+        }
 
 
 
