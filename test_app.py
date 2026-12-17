@@ -1970,3 +1970,280 @@ def test_ticket_search_sql_injection(
         ticket_client.get("/api/tickets")
         .get_json()["count"] == 5
     )
+
+
+@pytest.fixture
+def audited_ticket(ticket_client):
+    response = ticket_client.post(
+        "/api/tickets",
+        json={
+            "title": "Production outage",
+            "description": "Server unavailable",
+            "priority": "high",
+        },
+    )
+
+    assert response.status_code == 201
+    return response.get_json()
+
+
+def test_ticket_creation_audit(ticket_client, audited_ticket):
+    ticket_id = audited_ticket["id"]
+
+    response = ticket_client.get(
+        f"/api/tickets/{ticket_id}/audit"
+    )
+
+    assert response.status_code == 200
+    assert response.get_json()["count"] == 1
+
+    event = response.get_json()["events"][0]
+
+    assert event["ticket_id"] == ticket_id
+    assert event["actor_id"] == "ticket-test-admin"
+    assert event["actor_username"] == "ticket-test-admin"
+    assert event["action"] == "ticket.created"
+    assert event["field"] is None
+    assert event["created_at"] > 0
+
+
+def test_ticket_update_audit(
+    app, ticket_client, audited_ticket
+):
+    ticket_id = audited_ticket["id"]
+    url = f"/api/tickets/{ticket_id}"
+
+    response = ticket_client.patch(
+        f"{url}/assignment",
+        json={"assigned_to": "agent-001"},
+    )
+
+    assert response.status_code == 200
+
+    agent = make_role_client(
+        app, "agent", "agent-001"
+    )
+
+    response = agent.patch(
+        f"{url}/priority",
+        json={"priority": "critical"},
+    )
+
+    assert response.status_code == 200
+
+    response = agent.patch(
+        f"{url}/status",
+        json={"status": "in_progress"},
+    )
+
+    assert response.status_code == 200
+
+    response = ticket_client.get(f"{url}/audit")
+
+    assert response.status_code == 200
+    events = response.get_json()["events"]
+
+    assert len(events) == 4
+
+    expected = [
+        (
+            "assigned_to", None,
+            "agent-001", "ticket-test-admin"
+        ),
+        (
+            "priority", "high",
+            "critical", "agent-001"
+        ),
+        (
+            "status", "open",
+            "in_progress", "agent-001"
+        ),
+    ]
+
+    for event, values in zip(events[1:], expected):
+        assert event["action"] == "ticket.updated"
+
+        assert (
+            event["field"],
+            event["old_value"],
+            event["new_value"],
+            event["actor_id"],
+        ) == values
+
+
+def test_no_audit_for_unchanged_or_rejected_updates(
+    ticket_client, audited_ticket
+):
+    ticket_id = audited_ticket["id"]
+    url = f"/api/tickets/{ticket_id}"
+
+    response = ticket_client.patch(
+        f"{url}/priority",
+        json={"priority": "high"},
+    )
+
+    assert response.status_code == 200
+
+    response = ticket_client.patch(
+        f"{url}/status",
+        json={"status": "closed"},
+    )
+
+    assert response.status_code == 409
+
+    response = ticket_client.patch(
+        f"{url}/priority",
+        json={"priority": "invalid"},
+    )
+
+    assert response.status_code == 400
+
+    response = ticket_client.get(f"{url}/audit")
+
+    assert response.get_json()["count"] == 1
+
+
+def test_audit_access_permissions(
+    app, client, ticket_client, audited_ticket
+):
+    ticket_id = audited_ticket["id"]
+    url = f"/api/tickets/{ticket_id}/audit"
+
+    requester = make_role_client(
+        app, "requester", "audit-requester"
+    )
+
+    agent = make_role_client(
+        app, "agent", "agent-001"
+    )
+
+    assert client.get(url).status_code == 401
+    assert requester.get(url).status_code == 403
+    assert agent.get(url).status_code == 403
+    assert ticket_client.get(url).status_code == 200
+
+
+def test_audit_ticket_not_found(ticket_client):
+    response = ticket_client.get(
+        "/api/tickets/nonexistent-ticket/audit"
+    )
+
+    assert response.status_code == 404
+
+
+def test_audit_persistence(
+    app, ticket_client, audited_ticket
+):
+    ticket_id = audited_ticket["id"]
+    url = f"/api/tickets/{ticket_id}"
+
+    response = ticket_client.patch(
+        f"{url}/priority",
+        json={"priority": "critical"},
+    )
+
+    assert response.status_code == 200
+
+    original = ticket_client.get(
+        f"{url}/audit"
+    ).get_json()
+
+    restarted_app = create_app({
+        "TESTING": True,
+        "DATABASE": app.config["DATABASE"],
+    })
+
+    restarted_client = make_ticket_client(
+        restarted_app
+    )
+
+    response = restarted_client.get(f"{url}/audit")
+
+    assert response.status_code == 200
+    assert response.get_json() == original
+
+
+def test_audit_pagination(
+    ticket_client, audited_ticket
+):
+    ticket_id = audited_ticket["id"]
+    url = f"/api/tickets/{ticket_id}"
+
+    response = ticket_client.patch(
+        f"{url}/priority",
+        json={"priority": "critical"},
+    )
+
+    assert response.status_code == 200
+
+    first = ticket_client.get(
+        f"{url}/audit?limit=1&offset=0"
+    )
+
+    second = ticket_client.get(
+        f"{url}/audit?limit=1&offset=1"
+    )
+
+    assert first.status_code == 200
+    assert second.status_code == 200
+
+    assert first.get_json()["count"] == 1
+    assert second.get_json()["count"] == 1
+
+    assert (
+        first.get_json()["events"][0]["action"]
+        == "ticket.created"
+    )
+
+    assert (
+        second.get_json()["events"][0]["action"]
+        == "ticket.updated"
+    )
+
+    assert ticket_client.get(
+        f"{url}/audit?limit=0"
+    ).status_code == 400
+
+
+def test_audit_transaction_rollback(
+    app, ticket_client, audited_ticket
+):
+    ticket_id = audited_ticket["id"]
+
+    with app.app_context():
+        db = get_db()
+
+        with db:
+            db.execute("""
+                CREATE TRIGGER reject_audit_insert
+                BEFORE INSERT ON ticket_audit
+                BEGIN
+                    SELECT RAISE(ABORT, 'Audit failure');
+                END
+            """)
+
+    with pytest.raises(sqlite3.IntegrityError):
+        ticket_client.patch(
+            f"/api/tickets/{ticket_id}/priority",
+            json={"priority": "critical"},
+        )
+
+    stored = ticket_client.get(
+        f"/api/tickets/{ticket_id}"
+    )
+
+    assert stored.status_code == 200
+    assert stored.get_json()["priority"] == "high"
+
+    with pytest.raises(sqlite3.IntegrityError):
+        ticket_client.post(
+            "/api/tickets",
+            json={
+                "title": "Rollback test",
+                "description": "Audit insertion must succeed",
+            },
+        )
+
+    assert ticket_client.get(
+        "/api/tickets"
+    ).get_json()["count"] == 1

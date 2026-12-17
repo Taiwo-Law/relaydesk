@@ -163,6 +163,34 @@ def init_db():
             ON tickets(created_by)
         """)
 
+        # Create the ticket audit history table
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS ticket_audit (
+                id INTEGER PRIMARY KEY,
+                ticket_id TEXT NOT NULL
+                    REFERENCES tickets(id),
+                actor_id TEXT NOT NULL
+                    REFERENCES users(id),
+                action TEXT NOT NULL
+                    CHECK (
+                        action IN (
+                            'ticket.created',
+                            'ticket.updated'
+                        )
+                    ),
+                field TEXT,
+                old_value TEXT,
+                new_value TEXT,
+                created_at INTEGER NOT NULL
+            )
+        """)
+
+        db.execute("""
+            CREATE INDEX IF NOT EXISTS idx_ticket_audit_ticket_id
+            ON ticket_audit(ticket_id, id)
+        """)
+
+
 
 def unauthorized():
     response = jsonify({
@@ -337,6 +365,36 @@ def create_app(test_config=None):
         return jsonify({"status": "healthy"})
 
 
+    def record_ticket_audit(
+        db,
+        ticket_id,
+        action,
+        field=None,
+        old_value=None,
+        new_value=None,
+    ):
+        db.execute(
+            """
+            INSERT INTO ticket_audit (
+                ticket_id, actor_id, action,
+                field, old_value, new_value, created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                ticket_id,
+                g.auth_user["id"],
+                action,
+                field,
+                old_value,
+                new_value,
+                int(time.time()),
+            ),
+        )
+
+
+
+
     def serialize_ticket(row):
         return {
             field: row[field]
@@ -419,6 +477,12 @@ def create_app(test_config=None):
                     None,
                     g.auth_user["id"],
                 ),
+            )
+
+            record_ticket_audit(
+                db,
+                ticket["id"],
+                "ticket.created",
             )
 
         return jsonify(ticket), 201, {
@@ -622,14 +686,28 @@ def create_app(test_config=None):
                         "error": "Invalid or inactive support agent"
                     }), 400
 
-            db.execute(
-                statements[field],
-                (value, ticket_id),
-            )
+
+            old_value = ticket[field]
+
+            if old_value != value:
+                db.execute(
+                    statements[field],
+                    (value, ticket_id),
+                )
+
+                record_ticket_audit(
+                    db,
+                    ticket_id,
+                    "ticket.updated",
+                    field=field,
+                    old_value=old_value,
+                    new_value=value,
+                )
 
             updated = serialize_ticket(
                 find_ticket(db, ticket_id)
             )
+
 
         return jsonify(updated), 200
 
@@ -849,6 +927,74 @@ def create_app(test_config=None):
         return "", 204, {
             "Cache-Control": "no-store"
         }
+
+
+    @application.get("/api/tickets/<ticket_id>/audit")
+    @require_auth
+    def get_ticket_audit(ticket_id):
+        if g.auth_user["role"] != "admin":
+            return jsonify({
+                "error": "Permission denied"
+            }), 403
+
+        limit_value = request.args.get("limit", "50")
+        offset_value = request.args.get("offset", "0")
+
+        if (
+            not re.fullmatch(r"[0-9]{1,3}", limit_value)
+            or not re.fullmatch(r"[0-9]{1,7}", offset_value)
+        ):
+            return jsonify({
+                "error": "Invalid pagination parameters"
+            }), 400
+
+        limit = int(limit_value)
+        offset = int(offset_value)
+
+        if not 1 <= limit <= 100 or offset > 1000000:
+            return jsonify({
+                "error": "Invalid pagination parameters"
+            }), 400
+
+        db = get_db()
+
+        if find_ticket(db, ticket_id) is None:
+            return jsonify({
+                "error": "Ticket not found"
+            }), 404
+
+        rows = db.execute(
+            """
+            SELECT
+                ticket_audit.id,
+                ticket_audit.ticket_id,
+                ticket_audit.actor_id,
+                users.username AS actor_username,
+                ticket_audit.action,
+                ticket_audit.field,
+                ticket_audit.old_value,
+                ticket_audit.new_value,
+                ticket_audit.created_at
+            FROM ticket_audit
+            JOIN users
+                ON ticket_audit.actor_id = users.id
+            WHERE ticket_audit.ticket_id = ?
+            ORDER BY ticket_audit.id
+            LIMIT ? OFFSET ?
+            """,
+            (ticket_id, limit, offset),
+        ).fetchall()
+
+        events = [dict(row) for row in rows]
+
+        response = jsonify({
+            "events": events,
+            "count": len(events),
+        })
+
+        response.headers["Cache-Control"] = "no-store"
+
+        return response
 
 
 
