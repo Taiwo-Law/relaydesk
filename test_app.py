@@ -1753,3 +1753,220 @@ def test_ticket_access_disabled_account(app):
             )
 
     assert requester.get("/api/tickets").status_code == 401
+
+
+@pytest.fixture
+def sample_tickets(ticket_client):
+    records = [
+        ("Printer offline", "Office printer unavailable", "low"),
+        ("Server outage", "Production unavailable", "critical"),
+        ("Network issue", "Connection unstable", "high"),
+        ("Email issue", "Unable to send email", "high"),
+        ("Laptop issue", "Device running slowly", "medium"),
+    ]
+
+    tickets = []
+
+    for title, description, priority in records:
+        response = ticket_client.post(
+            "/api/tickets",
+            json={
+                "title": title,
+                "description": description,
+                "priority": priority,
+            },
+        )
+
+        assert response.status_code == 201
+        tickets.append(response.get_json())
+
+    return tickets
+
+
+def test_filter_tickets_by_priority(
+    ticket_client, sample_tickets
+):
+    response = ticket_client.get(
+        "/api/tickets?priority=high"
+    )
+
+    assert response.status_code == 200
+    assert response.get_json()["count"] == 2
+
+    assert all(
+        ticket["priority"] == "high"
+        for ticket in response.get_json()["tickets"]
+    )
+
+
+def test_filter_tickets_by_status(
+    ticket_client, sample_tickets
+):
+    ticket_id = sample_tickets[0]["id"]
+
+    updated = ticket_client.patch(
+        f"/api/tickets/{ticket_id}/status",
+        json={"status": "in_progress"},
+    )
+
+    assert updated.status_code == 200
+
+    response = ticket_client.get(
+        "/api/tickets?status=in_progress"
+    )
+
+    assert response.status_code == 200
+    assert response.get_json()["count"] == 1
+    assert response.get_json()["tickets"][0]["id"] == ticket_id
+
+
+def test_filter_tickets_by_assignment(
+    ticket_client, sample_tickets
+):
+    ticket_id = sample_tickets[0]["id"]
+
+    updated = ticket_client.patch(
+        f"/api/tickets/{ticket_id}/assignment",
+        json={"assigned_to": "agent-001"},
+    )
+
+    assert updated.status_code == 200
+
+    response = ticket_client.get(
+        "/api/tickets?assigned_to=agent-001"
+    )
+
+    assert response.status_code == 200
+    assert response.get_json()["count"] == 1
+    assert response.get_json()["tickets"][0]["id"] == ticket_id
+
+
+def test_ticket_search(ticket_client, sample_tickets):
+    for query in ["PRINTER", "office printer"]:
+        response = ticket_client.get(
+            "/api/tickets",
+            query_string={"q": query},
+        )
+
+        assert response.status_code == 200
+        assert response.get_json()["count"] == 1
+
+        assert (
+            response.get_json()["tickets"][0]["title"]
+            == "Printer offline"
+        )
+
+
+def test_combined_ticket_filters(
+    ticket_client, sample_tickets
+):
+    response = ticket_client.get(
+        "/api/tickets?status=open&priority=high&q=network"
+    )
+
+    assert response.status_code == 200
+    assert response.get_json()["count"] == 1
+
+    assert (
+        response.get_json()["tickets"][0]["title"]
+        == "Network issue"
+    )
+
+
+def test_ticket_pagination(ticket_client, sample_tickets):
+    first = ticket_client.get(
+        "/api/tickets?limit=2&offset=0"
+    )
+
+    second = ticket_client.get(
+        "/api/tickets?limit=2&offset=2"
+    )
+
+    third = ticket_client.get(
+        "/api/tickets?limit=2&offset=4"
+    )
+
+    for response in [first, second, third]:
+        assert response.status_code == 200
+        assert response.headers["X-Total-Count"] == "5"
+        assert response.headers["X-Limit"] == "2"
+
+    assert first.headers["X-Offset"] == "0"
+    assert second.headers["X-Offset"] == "2"
+    assert third.headers["X-Offset"] == "4"
+
+    combined = (
+        first.get_json()["tickets"]
+        + second.get_json()["tickets"]
+        + third.get_json()["tickets"]
+    )
+
+    assert combined == sample_tickets
+
+
+def test_invalid_ticket_filters(ticket_client):
+    invalid_queries = [
+        "status=unknown",
+        "priority=urgent",
+        "assigned_to=",
+        "limit=0",
+        "limit=101",
+        "limit=abc",
+        "offset=-1",
+        "offset=1000001",
+        "q=" + "x" * 201,
+    ]
+
+    for query in invalid_queries:
+        response = ticket_client.get(
+            f"/api/tickets?{query}"
+        )
+
+        assert response.status_code == 400
+
+
+def test_search_respects_ticket_ownership(app):
+    first = make_role_client(
+        app, "requester", "search-user-one"
+    )
+
+    second = make_role_client(
+        app, "requester", "search-user-two"
+    )
+
+    for requester in [first, second]:
+        response = requester.post(
+            "/api/tickets",
+            json={
+                "title": "Private server issue",
+                "description": "Confidential support request",
+                "priority": "high",
+            },
+        )
+
+        assert response.status_code == 201
+
+    response = first.get(
+        "/api/tickets?q=server&priority=high"
+    )
+
+    assert response.status_code == 200
+    assert response.get_json()["count"] == 1
+    assert response.headers["X-Total-Count"] == "1"
+
+
+def test_ticket_search_sql_injection(
+    ticket_client, sample_tickets
+):
+    response = ticket_client.get(
+        "/api/tickets",
+        query_string={"q": "' OR 1=1 --"},
+    )
+
+    assert response.status_code == 200
+    assert response.get_json()["count"] == 0
+
+    assert (
+        ticket_client.get("/api/tickets")
+        .get_json()["count"] == 5
+    )

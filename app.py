@@ -141,6 +141,29 @@ def init_db():
             ON auth_tokens(expires_at)
         """)
 
+
+        # Indexes for ticket filtering and ownership
+        db.execute("""
+            CREATE INDEX IF NOT EXISTS idx_tickets_status
+            ON tickets(status)
+        """)
+
+        db.execute("""
+            CREATE INDEX IF NOT EXISTS idx_tickets_priority
+            ON tickets(priority)
+        """)
+
+        db.execute("""
+            CREATE INDEX IF NOT EXISTS idx_tickets_assigned_to
+            ON tickets(assigned_to)
+        """)
+
+        db.execute("""
+            CREATE INDEX IF NOT EXISTS idx_tickets_created_by
+            ON tickets(created_by)
+        """)
+
+
 def unauthorized():
     response = jsonify({
         "error": "Authentication required"
@@ -402,31 +425,124 @@ def create_app(test_config=None):
             "Location": f"/api/tickets/{ticket['id']}"
         }
 
+
     @application.get("/api/tickets")
     @require_auth
     def list_tickets():
+        status = request.args.get("status")
+        priority = request.args.get("priority")
+        assigned_to = request.args.get("assigned_to")
+        search = request.args.get("q", "").strip()
+
+        limit_value = request.args.get("limit", "50")
+        offset_value = request.args.get("offset", "0")
+
+        if (
+            not re.fullmatch(r"[0-9]{1,3}", limit_value)
+            or not re.fullmatch(r"[0-9]{1,7}", offset_value)
+        ):
+            return jsonify({
+                "error": "Invalid pagination parameters"
+            }), 400
+
+        limit = int(limit_value)
+        offset = int(offset_value)
+
+        if not 1 <= limit <= 100 or offset > 1000000:
+            return jsonify({
+                "error": "Invalid pagination parameters"
+            }), 400
+
+        if status is not None and status not in {
+            "open", "in_progress", "resolved", "closed"
+        }:
+            return jsonify({
+                "error": "Invalid ticket status"
+            }), 400
+
+        if priority is not None and priority not in {
+            "low", "medium", "high", "critical"
+        }:
+            return jsonify({
+                "error": "Invalid ticket priority"
+            }), 400
+
+        if assigned_to is not None:
+            assigned_to = assigned_to.strip()
+
+            if not 1 <= len(assigned_to) <= 100:
+                return jsonify({
+                    "error": "Invalid agent identifier"
+                }), 400
+
+        if len(search) > 200:
+            return jsonify({
+                "error": "Search query is too long"
+            }), 400
+
+        conditions = []
+        parameters = []
+
+        # Enforce requester ownership before applying filters
+        if g.auth_user["role"] == "requester":
+            conditions.append("created_by = ?")
+            parameters.append(g.auth_user["id"])
+
+        if status is not None:
+            conditions.append("status = ?")
+            parameters.append(status)
+
+        if priority is not None:
+            conditions.append("priority = ?")
+            parameters.append(priority)
+
+        if assigned_to is not None:
+            conditions.append("assigned_to = ?")
+            parameters.append(assigned_to)
+
+        if search:
+            conditions.append(
+                "(instr(lower(title), lower(?)) > 0 "
+                "OR instr(lower(description), lower(?)) > 0)"
+            )
+
+            parameters.extend([search, search])
+
+        where_clause = ""
+
+        if conditions:
+            where_clause = " WHERE " + " AND ".join(conditions)
+
         db = get_db()
 
-        if g.auth_user["role"] == "requester":
+        with db:
+            db.execute("BEGIN")
+
+            total = db.execute(
+                "SELECT COUNT(*) FROM tickets" + where_clause,
+                parameters,
+            ).fetchone()[0]
+
             rows = db.execute(
-                """
-                SELECT * FROM tickets
-                WHERE created_by = ?
-                ORDER BY rowid
-                """,
-                (g.auth_user["id"],),
-            ).fetchall()
-        else:
-            rows = db.execute(
-                "SELECT * FROM tickets ORDER BY rowid"
+                "SELECT * FROM tickets"
+                + where_clause
+                + " ORDER BY rowid LIMIT ? OFFSET ?",
+                parameters + [limit, offset],
             ).fetchall()
 
         tickets = [serialize_ticket(row) for row in rows]
 
-        return jsonify({
+        response = jsonify({
             "tickets": tickets,
             "count": len(tickets),
         })
+
+        response.headers["X-Total-Count"] = str(total)
+        response.headers["X-Limit"] = str(limit)
+        response.headers["X-Offset"] = str(offset)
+        response.headers["Cache-Control"] = "no-store"
+
+        return response
 
     @application.get("/api/tickets/<ticket_id>")
     @require_auth
