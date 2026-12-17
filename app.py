@@ -105,6 +105,15 @@ def init_db():
         """)
 
 
+
+        # Migration: track ticket ownership
+        if "created_by" not in columns:
+            db.execute("""
+                ALTER TABLE tickets
+                ADD COLUMN created_by TEXT
+                REFERENCES users(id)
+            """)
+
         # Create the authentication tokens table
         db.execute("""
             CREATE TABLE IF NOT EXISTS auth_tokens (
@@ -304,7 +313,24 @@ def create_app(test_config=None):
     def health():
         return jsonify({"status": "healthy"})
 
+
+    def serialize_ticket(row):
+        return {
+            field: row[field]
+            for field in (
+                "id", "title", "description",
+                "status", "priority", "assigned_to"
+            )
+        }
+
+    def find_ticket(db, ticket_id):
+        return db.execute(
+            "SELECT * FROM tickets WHERE id = ?",
+            (ticket_id,),
+        ).fetchone()
+
     @application.post("/api/tickets")
+    @require_auth
     def create_ticket():
         data = request.get_json(silent=True)
 
@@ -327,8 +353,7 @@ def create_app(test_config=None):
 
         if (
             not isinstance(title, str)
-            or not title.strip()
-            or len(title.strip()) > 120
+            or not 1 <= len(title.strip()) <= 120
         ):
             return jsonify({
                 "error": "Title must be 1-120 characters"
@@ -336,8 +361,7 @@ def create_app(test_config=None):
 
         if (
             not isinstance(description, str)
-            or not description.strip()
-            or len(description.strip()) > 2000
+            or not 1 <= len(description.strip()) <= 2000
         ):
             return jsonify({
                 "error": "Description must be 1-2000 characters"
@@ -354,42 +378,50 @@ def create_app(test_config=None):
 
         db = get_db()
 
-        db.execute(
-            """
-            INSERT INTO tickets (
-                id, title, description, status, priority, assigned_to
+        with db:
+            db.execute(
+                """
+                INSERT INTO tickets (
+                    id, title, description, status,
+                    priority, assigned_to, created_by
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    ticket["id"],
+                    ticket["title"],
+                    ticket["description"],
+                    ticket["status"],
+                    ticket["priority"],
+                    None,
+                    g.auth_user["id"],
+                ),
             )
-            VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            (
-                ticket["id"],
-                ticket["title"],
-                ticket["description"],
-                ticket["status"],
-                ticket["priority"],
-                ticket["assigned_to"],
-            ),
-        )
-
-        db.commit()
 
         return jsonify(ticket), 201, {
             "Location": f"/api/tickets/{ticket['id']}"
         }
 
     @application.get("/api/tickets")
+    @require_auth
     def list_tickets():
         db = get_db()
 
-        rows = db.execute(
-            """
-            SELECT id, title, description, status, priority, assigned_to, priority
-            FROM tickets
-            ORDER BY rowid
-            """
-        ).fetchall()
+        if g.auth_user["role"] == "requester":
+            rows = db.execute(
+                """
+                SELECT * FROM tickets
+                WHERE created_by = ?
+                ORDER BY rowid
+                """,
+                (g.auth_user["id"],),
+            ).fetchall()
+        else:
+            rows = db.execute(
+                "SELECT * FROM tickets ORDER BY rowid"
+            ).fetchall()
 
-        tickets = [dict(row) for row in rows]
+        tickets = [serialize_ticket(row) for row in rows]
 
         return jsonify({
             "tickets": tickets,
@@ -397,27 +429,100 @@ def create_app(test_config=None):
         })
 
     @application.get("/api/tickets/<ticket_id>")
+    @require_auth
     def get_ticket(ticket_id):
-        db = get_db()
+        ticket = find_ticket(get_db(), ticket_id)
 
-        ticket = db.execute(
-            """
-            SELECT id, title, description, status, priority, assigned_to, priority
-            FROM tickets
-            WHERE id = ?
-            """,
-            (ticket_id,),
-        ).fetchone()
-
-        if ticket is None:
+        if ticket is None or (
+            g.auth_user["role"] == "requester"
+            and ticket["created_by"] != g.auth_user["id"]
+        ):
             return jsonify({
                 "error": "Ticket not found"
             }), 404
 
-        return jsonify(dict(ticket))
+        return jsonify(serialize_ticket(ticket))
+
+    def change_ticket(ticket_id, field, value):
+        db = get_db()
+        role = g.auth_user["role"]
+
+        statements = {
+            "status": "UPDATE tickets SET status = ? WHERE id = ?",
+            "priority": "UPDATE tickets SET priority = ? WHERE id = ?",
+            "assigned_to": (
+                "UPDATE tickets SET assigned_to = ? WHERE id = ?"
+            ),
+        }
+
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+
+            ticket = find_ticket(db, ticket_id)
+
+            if ticket is None:
+                return jsonify({
+                    "error": "Ticket not found"
+                }), 404
+
+            if role == "agent" and (
+                ticket["assigned_to"] != g.auth_user["id"]
+            ):
+                return jsonify({
+                    "error": "Permission denied"
+                }), 403
+
+            if field == "status":
+                transitions = {
+                    "open": {"in_progress"},
+                    "in_progress": {"resolved"},
+                    "resolved": {"closed"},
+                    "closed": set(),
+                }
+
+                current = ticket["status"]
+
+                if (
+                    value != current
+                    and value not in transitions[current]
+                ):
+                    return jsonify({
+                        "error": "Invalid status transition"
+                    }), 409
+
+            if field == "assigned_to" and value is not None:
+                agent = db.execute(
+                    """
+                    SELECT id FROM users
+                    WHERE id = ?
+                        AND role = 'agent'
+                        AND is_active = 1
+                    """,
+                    (value,),
+                ).fetchone()
+
+                if agent is None:
+                    return jsonify({
+                        "error": "Invalid or inactive support agent"
+                    }), 400
+
+            db.execute(
+                statements[field],
+                (value, ticket_id),
+            )
+
+            updated = serialize_ticket(
+                find_ticket(db, ticket_id)
+            )
+
+        return jsonify(updated), 200
 
     @application.patch("/api/tickets/<ticket_id>/status")
+    @require_auth
     def update_ticket_status(ticket_id):
+        if g.auth_user["role"] not in {"agent", "admin"}:
+            return jsonify({"error": "Permission denied"}), 403
+
         data = request.get_json(silent=True)
 
         if not isinstance(data, dict):
@@ -425,68 +530,26 @@ def create_app(test_config=None):
                 "error": "A JSON object is required"
             }), 400
 
-        new_status = data.get("status")
-
-        allowed_transitions = {
-            "open": {"in_progress"},
-            "in_progress": {"resolved"},
-            "resolved": {"closed"},
-            "closed": set(),
-        }
+        status = data.get("status")
 
         if (
-            not isinstance(new_status, str)
-            or new_status not in allowed_transitions
+            not isinstance(status, str)
+            or status not in {
+                "open", "in_progress", "resolved", "closed"
+            }
         ):
             return jsonify({
                 "error": "Invalid ticket status"
             }), 400
 
-        db = get_db()
-
-        with db:
-            db.execute("BEGIN IMMEDIATE")
-
-            ticket = db.execute(
-                """
-                SELECT id, title, description, status, priority, assigned_to, priority
-                FROM tickets
-                WHERE id = ?
-                """,
-                (ticket_id,),
-            ).fetchone()
-
-            if ticket is None:
-                return jsonify({
-                    "error": "Ticket not found"
-                }), 404
-
-            current_status = ticket["status"]
-
-            if (
-                new_status != current_status
-                and new_status not in allowed_transitions[current_status]
-            ):
-                return jsonify({
-                    "error": "Invalid status transition"
-                }), 409
-
-            db.execute(
-                """
-                UPDATE tickets
-                SET status = ?
-                WHERE id = ?
-                """,
-                (new_status, ticket_id),
-            )
-
-            updated_ticket = dict(ticket)
-            updated_ticket["status"] = new_status
-
-        return jsonify(updated_ticket), 200
+        return change_ticket(ticket_id, "status", status)
 
     @application.patch("/api/tickets/<ticket_id>/priority")
+    @require_auth
     def update_ticket_priority(ticket_id):
+        if g.auth_user["role"] not in {"agent", "admin"}:
+            return jsonify({"error": "Permission denied"}), 403
+
         data = request.get_json(silent=True)
 
         if not isinstance(data, dict):
@@ -504,37 +567,14 @@ def create_app(test_config=None):
                 "error": "Invalid ticket priority"
             }), 400
 
-        db = get_db()
-
-        with db:
-            result = db.execute(
-                """
-                UPDATE tickets
-                SET priority = ?
-                WHERE id = ?
-                """,
-                (priority, ticket_id),
-            )
-
-            if result.rowcount == 0:
-                return jsonify({
-                    "error": "Ticket not found"
-                }), 404
-
-            ticket = db.execute(
-                """
-                SELECT id, title, description, status, priority, assigned_to
-                FROM tickets
-                WHERE id = ?
-                """,
-                (ticket_id,),
-            ).fetchone()
-
-        return jsonify(dict(ticket)), 200
-
+        return change_ticket(ticket_id, "priority", priority)
 
     @application.patch("/api/tickets/<ticket_id>/assignment")
+    @require_auth
     def update_ticket_assignment(ticket_id):
+        if g.auth_user["role"] != "admin":
+            return jsonify({"error": "Permission denied"}), 403
+
         data = request.get_json(silent=True)
 
         if not isinstance(data, dict):
@@ -547,49 +587,20 @@ def create_app(test_config=None):
                 "error": "assigned_to is required"
             }), 400
 
-        assigned_to = data["assigned_to"]
+        agent = data["assigned_to"]
 
-        if assigned_to is not None:
+        if agent is not None:
             if (
-                not isinstance(assigned_to, str)
-                or not assigned_to.strip()
-                or len(assigned_to.strip()) > 100
+                not isinstance(agent, str)
+                or not 1 <= len(agent.strip()) <= 100
             ):
                 return jsonify({
                     "error": "Invalid agent identifier"
                 }), 400
 
-            assigned_to = assigned_to.strip()
+            agent = agent.strip()
 
-        db = get_db()
-
-        with db:
-            result = db.execute(
-                """
-                UPDATE tickets
-                SET assigned_to = ?
-                WHERE id = ?
-                """,
-                (assigned_to, ticket_id),
-            )
-
-            if result.rowcount == 0:
-                return jsonify({
-                    "error": "Ticket not found"
-                }), 404
-
-            ticket = db.execute(
-                """
-                SELECT id, title, description, status,
-                       priority, assigned_to
-                FROM tickets
-                WHERE id = ?
-                """,
-                (ticket_id,),
-            ).fetchone()
-
-        return jsonify(dict(ticket)), 200
-
+        return change_ticket(ticket_id, "assigned_to", agent)
 
     @application.post("/api/auth/login")
     def login():

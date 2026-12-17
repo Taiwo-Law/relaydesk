@@ -45,8 +45,73 @@ def test_health(client):
     }
 
 
-def test_create_ticket(client):
-    response = client.post(
+
+def seed_test_user(db, user_id, role, active=1):
+    from app import DUMMY_PASSWORD_HASH
+
+    db.execute(
+        """
+        INSERT INTO users (
+            id, username, password_hash, role, is_active
+        )
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO NOTHING
+        """,
+        (user_id, user_id, DUMMY_PASSWORD_HASH, role, active),
+    )
+
+
+def make_role_client(application, role, user_id):
+    import secrets
+
+    token = secrets.token_urlsafe(32)
+    token_hash = hashlib.sha256(token.encode()).hexdigest()
+    now = int(time.time())
+
+    with application.app_context():
+        db = get_db()
+
+        with db:
+            seed_test_user(db, user_id, role)
+
+            db.execute(
+                """
+                INSERT INTO auth_tokens (
+                    token_hash, user_id, created_at, expires_at
+                )
+                VALUES (?, ?, ?, ?)
+                """,
+                (token_hash, user_id, now, now + 3600),
+            )
+
+    authenticated = application.test_client()
+    authenticated.environ_base["HTTP_AUTHORIZATION"] = (
+        f"Bearer {token}"
+    )
+
+    return authenticated
+
+
+def make_ticket_client(application):
+    with application.app_context():
+        db = get_db()
+
+        with db:
+            seed_test_user(db, "agent-001", "agent")
+            seed_test_user(db, "agent-002", "agent")
+
+    return make_role_client(
+        application, "admin", "ticket-test-admin"
+    )
+
+
+@pytest.fixture
+def ticket_client(app):
+    return make_ticket_client(app)
+
+
+def test_create_ticket(ticket_client):
+    response = ticket_client.post(
         "/api/tickets",
         json={
             "title": "Printer offline",
@@ -65,8 +130,8 @@ def test_create_ticket(client):
     assert response.headers["Location"] == f"/api/tickets/{ticket['id']}"
 
 
-def test_list_tickets(client):
-    response = client.get("/api/tickets")
+def test_list_tickets(ticket_client):
+    response = ticket_client.get("/api/tickets")
 
     assert response.status_code == 200
     assert response.get_json() == {
@@ -74,7 +139,7 @@ def test_list_tickets(client):
         "count": 0,
     }
 
-    created = client.post(
+    created = ticket_client.post(
         "/api/tickets",
         json={
             "title": "Network outage",
@@ -84,15 +149,15 @@ def test_list_tickets(client):
 
     assert created.status_code == 201
 
-    response = client.get("/api/tickets")
+    response = ticket_client.get("/api/tickets")
 
     assert response.status_code == 200
     assert response.get_json()["count"] == 1
     assert response.get_json()["tickets"] == [created.get_json()]
 
 
-def test_get_ticket_by_id(client):
-    created = client.post(
+def test_get_ticket_by_id(ticket_client):
+    created = ticket_client.post(
         "/api/tickets",
         json={
             "title": "Laptop issue",
@@ -104,13 +169,13 @@ def test_get_ticket_by_id(client):
 
     ticket = created.get_json()
 
-    response = client.get(f"/api/tickets/{ticket['id']}")
+    response = ticket_client.get(f"/api/tickets/{ticket['id']}")
 
     assert response.status_code == 200
     assert response.get_json() == ticket
 
 
-def test_invalid_ticket(client):
+def test_invalid_ticket(ticket_client):
     invalid_payloads = [
         {},
         {"title": "", "description": "Test"},
@@ -121,16 +186,16 @@ def test_invalid_ticket(client):
     ]
 
     for payload in invalid_payloads:
-        response = client.post("/api/tickets", json=payload)
+        response = ticket_client.post("/api/tickets", json=payload)
 
         assert response.status_code == 400
         assert "error" in response.get_json()
 
-    assert client.get("/api/tickets").get_json()["count"] == 0
+    assert ticket_client.get("/api/tickets").get_json()["count"] == 0
 
 
-def test_ticket_not_found(client):
-    response = client.get("/api/tickets/nonexistent-ticket")
+def test_ticket_not_found(ticket_client):
+    response = ticket_client.get("/api/tickets/nonexistent-ticket")
 
     assert response.status_code == 404
     assert response.get_json() == {
@@ -138,8 +203,8 @@ def test_ticket_not_found(client):
     }
 
 
-def test_ticket_persistence(app, client):
-    response = client.post(
+def test_ticket_persistence(app, ticket_client):
+    response = ticket_client.post(
         "/api/tickets",
         json={
             "title": "Persistence test",
@@ -156,7 +221,7 @@ def test_ticket_persistence(app, client):
         "DATABASE": app.config["DATABASE"],
     })
 
-    restarted_client = restarted_app.test_client()
+    restarted_client = make_ticket_client(restarted_app)
 
     response = restarted_client.get(
         f"/api/tickets/{ticket['id']}"
@@ -166,8 +231,8 @@ def test_ticket_persistence(app, client):
     assert response.get_json() == ticket
 
 
-def test_ticket_status_lifecycle(client):
-    created = client.post(
+def test_ticket_status_lifecycle(ticket_client):
+    created = ticket_client.post(
         "/api/tickets",
         json={
             "title": "Network outage",
@@ -180,7 +245,7 @@ def test_ticket_status_lifecycle(client):
     ticket_id = created.get_json()["id"]
 
     for status in ["in_progress", "resolved", "closed"]:
-        response = client.patch(
+        response = ticket_client.patch(
             f"/api/tickets/{ticket_id}/status",
             json={"status": status},
         )
@@ -188,14 +253,14 @@ def test_ticket_status_lifecycle(client):
         assert response.status_code == 200
         assert response.get_json()["status"] == status
 
-        stored = client.get(f"/api/tickets/{ticket_id}")
+        stored = ticket_client.get(f"/api/tickets/{ticket_id}")
 
         assert stored.status_code == 200
         assert stored.get_json()["status"] == status
 
 
-def test_invalid_ticket_status(client):
-    created = client.post(
+def test_invalid_ticket_status(ticket_client):
+    created = ticket_client.post(
         "/api/tickets",
         json={
             "title": "Printer issue",
@@ -207,7 +272,7 @@ def test_invalid_ticket_status(client):
     ticket_id = created.get_json()["id"]
 
     for status in ["invalid", "", 123, None]:
-        response = client.patch(
+        response = ticket_client.patch(
             f"/api/tickets/{ticket_id}/status",
             json={"status": status},
         )
@@ -215,12 +280,12 @@ def test_invalid_ticket_status(client):
         assert response.status_code == 400
         assert "error" in response.get_json()
 
-    stored = client.get(f"/api/tickets/{ticket_id}")
+    stored = ticket_client.get(f"/api/tickets/{ticket_id}")
     assert stored.get_json()["status"] == "open"
 
 
-def test_invalid_status_transition(client):
-    created = client.post(
+def test_invalid_status_transition(ticket_client):
+    created = ticket_client.post(
         "/api/tickets",
         json={
             "title": "Laptop issue",
@@ -231,20 +296,20 @@ def test_invalid_status_transition(client):
     assert created.status_code == 201
     ticket_id = created.get_json()["id"]
 
-    response = client.patch(
+    response = ticket_client.patch(
         f"/api/tickets/{ticket_id}/status",
         json={"status": "closed"},
     )
 
     assert response.status_code == 409
 
-    stored = client.get(f"/api/tickets/{ticket_id}")
+    stored = ticket_client.get(f"/api/tickets/{ticket_id}")
 
     assert stored.get_json()["status"] == "open"
 
 
-def test_status_update_ticket_not_found(client):
-    response = client.patch(
+def test_status_update_ticket_not_found(ticket_client):
+    response = ticket_client.patch(
         "/api/tickets/nonexistent-ticket/status",
         json={"status": "in_progress"},
     )
@@ -255,8 +320,8 @@ def test_status_update_ticket_not_found(client):
     }
 
 
-def test_repeat_ticket_status(client):
-    created = client.post(
+def test_repeat_ticket_status(ticket_client):
+    created = ticket_client.post(
         "/api/tickets",
         json={
             "title": "Email issue",
@@ -267,7 +332,7 @@ def test_repeat_ticket_status(client):
     assert created.status_code == 201
     ticket_id = created.get_json()["id"]
 
-    response = client.patch(
+    response = ticket_client.patch(
         f"/api/tickets/{ticket_id}/status",
         json={"status": "open"},
     )
@@ -276,8 +341,8 @@ def test_repeat_ticket_status(client):
     assert response.get_json()["status"] == "open"
 
 
-def test_status_persistence(app, client):
-    created = client.post(
+def test_status_persistence(app, ticket_client):
+    created = ticket_client.post(
         "/api/tickets",
         json={
             "title": "Database issue",
@@ -288,7 +353,7 @@ def test_status_persistence(app, client):
     assert created.status_code == 201
     ticket_id = created.get_json()["id"]
 
-    response = client.patch(
+    response = ticket_client.patch(
         f"/api/tickets/{ticket_id}/status",
         json={"status": "in_progress"},
     )
@@ -300,7 +365,7 @@ def test_status_persistence(app, client):
         "DATABASE": app.config["DATABASE"],
     })
 
-    response = restarted_app.test_client().get(
+    response = make_ticket_client(restarted_app).get(
         f"/api/tickets/{ticket_id}"
     )
 
@@ -308,8 +373,8 @@ def test_status_persistence(app, client):
     assert response.get_json()["status"] == "in_progress"
 
 
-def test_default_ticket_priority(client):
-    response = client.post(
+def test_default_ticket_priority(ticket_client):
+    response = ticket_client.post(
         "/api/tickets",
         json={
             "title": "Printer issue",
@@ -321,9 +386,9 @@ def test_default_ticket_priority(client):
     assert response.get_json()["priority"] == "medium"
 
 
-def test_valid_ticket_priorities(client):
+def test_valid_ticket_priorities(ticket_client):
     for priority in ["low", "medium", "high", "critical"]:
-        response = client.post(
+        response = ticket_client.post(
             "/api/tickets",
             json={
                 "title": "Support request",
@@ -337,15 +402,15 @@ def test_valid_ticket_priorities(client):
         ticket = response.get_json()
         assert ticket["priority"] == priority
 
-        stored = client.get(f"/api/tickets/{ticket['id']}")
+        stored = ticket_client.get(f"/api/tickets/{ticket['id']}")
 
         assert stored.status_code == 200
         assert stored.get_json()["priority"] == priority
 
 
-def test_invalid_ticket_priority(client):
+def test_invalid_ticket_priority(ticket_client):
     for priority in ["urgent", "", 123, None, [], {}]:
-        response = client.post(
+        response = ticket_client.post(
             "/api/tickets",
             json={
                 "title": "Support request",
@@ -357,11 +422,11 @@ def test_invalid_ticket_priority(client):
         assert response.status_code == 400
         assert response.get_json()["error"] == "Invalid ticket priority"
 
-    assert client.get("/api/tickets").get_json()["count"] == 0
+    assert ticket_client.get("/api/tickets").get_json()["count"] == 0
 
 
-def test_priority_preserved_during_status_update(client):
-    response = client.post(
+def test_priority_preserved_during_status_update(ticket_client):
+    response = ticket_client.post(
         "/api/tickets",
         json={
             "title": "Server outage",
@@ -373,7 +438,7 @@ def test_priority_preserved_during_status_update(client):
     assert response.status_code == 201
     ticket_id = response.get_json()["id"]
 
-    updated = client.patch(
+    updated = ticket_client.patch(
         f"/api/tickets/{ticket_id}/status",
         json={"status": "in_progress"},
     )
@@ -382,7 +447,7 @@ def test_priority_preserved_during_status_update(client):
     assert updated.get_json()["status"] == "in_progress"
     assert updated.get_json()["priority"] == "critical"
 
-    stored = client.get(f"/api/tickets/{ticket_id}")
+    stored = ticket_client.get(f"/api/tickets/{ticket_id}")
 
     assert stored.get_json()["priority"] == "critical"
 
@@ -428,9 +493,9 @@ def test_priority_schema_migration(tmp_path):
         init_db()
         init_db()
 
-    client = application.test_client()
+    ticket_client = make_ticket_client(application)
 
-    response = client.get("/api/tickets/legacy-ticket")
+    response = ticket_client.get("/api/tickets/legacy-ticket")
 
 
     assert response.get_json() == {
@@ -443,10 +508,10 @@ def test_priority_schema_migration(tmp_path):
     }
 
 
-    assert client.get("/api/tickets").get_json()["count"] == 1
+    assert ticket_client.get("/api/tickets").get_json()["count"] == 1
 
-def test_ticket_priority_update(client):
-    created = client.post(
+def test_ticket_priority_update(ticket_client):
+    created = ticket_client.post(
         "/api/tickets",
         json={
             "title": "Network issue",
@@ -459,7 +524,7 @@ def test_ticket_priority_update(client):
     ticket_id = ticket["id"]
 
     for priority in ["high", "critical", "low", "medium"]:
-        response = client.patch(
+        response = ticket_client.patch(
             f"/api/tickets/{ticket_id}/priority",
             json={"priority": priority},
         )
@@ -469,14 +534,14 @@ def test_ticket_priority_update(client):
         expected = {**ticket, "priority": priority}
         assert response.get_json() == expected
 
-        stored = client.get(f"/api/tickets/{ticket_id}")
+        stored = ticket_client.get(f"/api/tickets/{ticket_id}")
 
         assert stored.status_code == 200
         assert stored.get_json() == expected
 
 
-def test_invalid_priority_update(client):
-    created = client.post(
+def test_invalid_priority_update(ticket_client):
+    created = ticket_client.post(
         "/api/tickets",
         json={
             "title": "Printer issue",
@@ -488,7 +553,7 @@ def test_invalid_priority_update(client):
     ticket_id = created.get_json()["id"]
 
     for priority in ["urgent", "", 123, None, [], {}]:
-        response = client.patch(
+        response = ticket_client.patch(
             f"/api/tickets/{ticket_id}/priority",
             json={"priority": priority},
         )
@@ -496,14 +561,14 @@ def test_invalid_priority_update(client):
         assert response.status_code == 400
         assert response.get_json()["error"] == "Invalid ticket priority"
 
-    stored = client.get(f"/api/tickets/{ticket_id}")
+    stored = ticket_client.get(f"/api/tickets/{ticket_id}")
 
     assert stored.status_code == 200
     assert stored.get_json()["priority"] == "medium"
 
 
-def test_priority_update_invalid_request(client):
-    created = client.post(
+def test_priority_update_invalid_request(ticket_client):
+    created = ticket_client.post(
         "/api/tickets",
         json={
             "title": "Email issue",
@@ -514,7 +579,7 @@ def test_priority_update_invalid_request(client):
     assert created.status_code == 201
     ticket_id = created.get_json()["id"]
 
-    response = client.patch(
+    response = ticket_client.patch(
         f"/api/tickets/{ticket_id}/priority",
         json=["critical"],
     )
@@ -522,19 +587,19 @@ def test_priority_update_invalid_request(client):
     assert response.status_code == 400
     assert response.get_json()["error"] == "A JSON object is required"
 
-    response = client.patch(
+    response = ticket_client.patch(
         f"/api/tickets/{ticket_id}/priority",
         json={},
     )
 
     assert response.status_code == 400
 
-    stored = client.get(f"/api/tickets/{ticket_id}")
+    stored = ticket_client.get(f"/api/tickets/{ticket_id}")
     assert stored.get_json()["priority"] == "medium"
 
 
-def test_priority_update_ticket_not_found(client):
-    response = client.patch(
+def test_priority_update_ticket_not_found(ticket_client):
+    response = ticket_client.patch(
         "/api/tickets/nonexistent-ticket/priority",
         json={"priority": "high"},
     )
@@ -545,8 +610,8 @@ def test_priority_update_ticket_not_found(client):
     }
 
 
-def test_repeat_ticket_priority(client):
-    created = client.post(
+def test_repeat_ticket_priority(ticket_client):
+    created = ticket_client.post(
         "/api/tickets",
         json={
             "title": "Laptop issue",
@@ -558,7 +623,7 @@ def test_repeat_ticket_priority(client):
     assert created.status_code == 201
     ticket = created.get_json()
 
-    response = client.patch(
+    response = ticket_client.patch(
         f"/api/tickets/{ticket['id']}/priority",
         json={"priority": "high"},
     )
@@ -567,8 +632,8 @@ def test_repeat_ticket_priority(client):
     assert response.get_json() == ticket
 
 
-def test_priority_update_persistence(app, client):
-    created = client.post(
+def test_priority_update_persistence(app, ticket_client):
+    created = ticket_client.post(
         "/api/tickets",
         json={
             "title": "Server issue",
@@ -579,7 +644,7 @@ def test_priority_update_persistence(app, client):
     assert created.status_code == 201
     ticket_id = created.get_json()["id"]
 
-    response = client.patch(
+    response = ticket_client.patch(
         f"/api/tickets/{ticket_id}/priority",
         json={"priority": "critical"},
     )
@@ -591,7 +656,7 @@ def test_priority_update_persistence(app, client):
         "DATABASE": app.config["DATABASE"],
     })
 
-    response = restarted_app.test_client().get(
+    response = make_ticket_client(restarted_app).get(
         f"/api/tickets/{ticket_id}"
     )
 
@@ -599,8 +664,8 @@ def test_priority_update_persistence(app, client):
     assert response.get_json()["priority"] == "critical"
 
 
-def test_default_ticket_assignment(client):
-    response = client.post(
+def test_default_ticket_assignment(ticket_client):
+    response = ticket_client.post(
         "/api/tickets",
         json={
             "title": "Printer issue",
@@ -612,8 +677,8 @@ def test_default_ticket_assignment(client):
     assert response.get_json()["assigned_to"] is None
 
 
-def test_ticket_assignment_lifecycle(client):
-    created = client.post(
+def test_ticket_assignment_lifecycle(ticket_client):
+    created = ticket_client.post(
         "/api/tickets",
         json={
             "title": "Network outage",
@@ -627,7 +692,7 @@ def test_ticket_assignment_lifecycle(client):
     ticket_id = ticket["id"]
 
     for agent in ["agent-001", "agent-002", "agent-002", None]:
-        response = client.patch(
+        response = ticket_client.patch(
             f"/api/tickets/{ticket_id}/assignment",
             json={"assigned_to": agent},
         )
@@ -637,14 +702,14 @@ def test_ticket_assignment_lifecycle(client):
         expected = {**ticket, "assigned_to": agent}
         assert response.get_json() == expected
 
-        stored = client.get(f"/api/tickets/{ticket_id}")
+        stored = ticket_client.get(f"/api/tickets/{ticket_id}")
 
         assert stored.status_code == 200
         assert stored.get_json() == expected
 
 
-def test_invalid_ticket_assignment(client):
-    created = client.post(
+def test_invalid_ticket_assignment(ticket_client):
+    created = ticket_client.post(
         "/api/tickets",
         json={
             "title": "Laptop issue",
@@ -656,7 +721,7 @@ def test_invalid_ticket_assignment(client):
     ticket_id = created.get_json()["id"]
 
     for agent in ["", "   ", 123, True, [], {}, "x" * 101]:
-        response = client.patch(
+        response = ticket_client.patch(
             f"/api/tickets/{ticket_id}/assignment",
             json={"assigned_to": agent},
         )
@@ -664,14 +729,14 @@ def test_invalid_ticket_assignment(client):
         assert response.status_code == 400
         assert response.get_json()["error"] == "Invalid agent identifier"
 
-    stored = client.get(f"/api/tickets/{ticket_id}")
+    stored = ticket_client.get(f"/api/tickets/{ticket_id}")
 
     assert stored.status_code == 200
     assert stored.get_json()["assigned_to"] is None
 
 
-def test_assignment_invalid_request(client):
-    created = client.post(
+def test_assignment_invalid_request(ticket_client):
+    created = ticket_client.post(
         "/api/tickets",
         json={
             "title": "Email issue",
@@ -682,7 +747,7 @@ def test_assignment_invalid_request(client):
     assert created.status_code == 201
     ticket_id = created.get_json()["id"]
 
-    response = client.patch(
+    response = ticket_client.patch(
         f"/api/tickets/{ticket_id}/assignment",
         json=["agent-001"],
     )
@@ -690,7 +755,7 @@ def test_assignment_invalid_request(client):
     assert response.status_code == 400
     assert response.get_json()["error"] == "A JSON object is required"
 
-    response = client.patch(
+    response = ticket_client.patch(
         f"/api/tickets/{ticket_id}/assignment",
         json={},
     )
@@ -699,8 +764,8 @@ def test_assignment_invalid_request(client):
     assert response.get_json()["error"] == "assigned_to is required"
 
 
-def test_assignment_ticket_not_found(client):
-    response = client.patch(
+def test_assignment_ticket_not_found(ticket_client):
+    response = ticket_client.patch(
         "/api/tickets/nonexistent-ticket/assignment",
         json={"assigned_to": "agent-001"},
     )
@@ -711,8 +776,8 @@ def test_assignment_ticket_not_found(client):
     }
 
 
-def test_assignment_persistence(app, client):
-    created = client.post(
+def test_assignment_persistence(app, ticket_client):
+    created = ticket_client.post(
         "/api/tickets",
         json={
             "title": "Server issue",
@@ -723,7 +788,7 @@ def test_assignment_persistence(app, client):
     assert created.status_code == 201
     ticket_id = created.get_json()["id"]
 
-    response = client.patch(
+    response = ticket_client.patch(
         f"/api/tickets/{ticket_id}/assignment",
         json={"assigned_to": "agent-001"},
     )
@@ -735,7 +800,7 @@ def test_assignment_persistence(app, client):
         "DATABASE": app.config["DATABASE"],
     })
 
-    response = restarted_app.test_client().get(
+    response = make_ticket_client(restarted_app).get(
         f"/api/tickets/{ticket_id}"
     )
 
@@ -743,8 +808,8 @@ def test_assignment_persistence(app, client):
     assert response.get_json()["assigned_to"] == "agent-001"
 
 
-def test_assignment_preserved_during_updates(client):
-    created = client.post(
+def test_assignment_preserved_during_updates(ticket_client):
+    created = ticket_client.post(
         "/api/tickets",
         json={
             "title": "Database outage",
@@ -755,7 +820,7 @@ def test_assignment_preserved_during_updates(client):
     assert created.status_code == 201
     ticket_id = created.get_json()["id"]
 
-    assigned = client.patch(
+    assigned = ticket_client.patch(
         f"/api/tickets/{ticket_id}/assignment",
         json={"assigned_to": "  agent-001  "},
     )
@@ -763,7 +828,7 @@ def test_assignment_preserved_during_updates(client):
     assert assigned.status_code == 200
     assert assigned.get_json()["assigned_to"] == "agent-001"
 
-    status_update = client.patch(
+    status_update = ticket_client.patch(
         f"/api/tickets/{ticket_id}/status",
         json={"status": "in_progress"},
     )
@@ -771,7 +836,7 @@ def test_assignment_preserved_during_updates(client):
     assert status_update.status_code == 200
     assert status_update.get_json()["assigned_to"] == "agent-001"
 
-    priority_update = client.patch(
+    priority_update = ticket_client.patch(
         f"/api/tickets/{ticket_id}/priority",
         json={"priority": "critical"},
     )
@@ -779,7 +844,7 @@ def test_assignment_preserved_during_updates(client):
     assert priority_update.status_code == 200
     assert priority_update.get_json()["assigned_to"] == "agent-001"
 
-    stored = client.get(f"/api/tickets/{ticket_id}")
+    stored = ticket_client.get(f"/api/tickets/{ticket_id}")
 
     assert stored.status_code == 200
     assert stored.get_json()["assigned_to"] == "agent-001"
@@ -1431,3 +1496,260 @@ def test_repeated_logout(client, auth_session):
 
     assert first.status_code == 204
     assert second.status_code == 401
+
+def test_ticket_endpoints_require_authentication(client):
+    requests = [
+        ("GET", "/api/tickets"),
+        ("POST", "/api/tickets"),
+        ("GET", "/api/tickets/example"),
+        ("PATCH", "/api/tickets/example/status"),
+        ("PATCH", "/api/tickets/example/priority"),
+        ("PATCH", "/api/tickets/example/assignment"),
+    ]
+
+    for method, path in requests:
+        response = client.open(path, method=method)
+        assert response.status_code == 401
+
+
+def test_requester_ticket_ownership(app):
+    first = make_role_client(app, "requester", "requester-one")
+    second = make_role_client(app, "requester", "requester-two")
+
+    response = first.post(
+        "/api/tickets",
+        json={
+            "title": "Private support request",
+            "description": "Testing ownership",
+            "created_by": "requester-two",
+        },
+    )
+
+    assert response.status_code == 201
+    ticket_id = response.get_json()["id"]
+
+    assert first.get("/api/tickets").get_json()["count"] == 1
+    assert second.get("/api/tickets").get_json()["count"] == 0
+
+    assert first.get(
+        f"/api/tickets/{ticket_id}"
+    ).status_code == 200
+
+    assert second.get(
+        f"/api/tickets/{ticket_id}"
+    ).status_code == 404
+
+
+def test_requester_cannot_modify_tickets(app):
+    requester = make_role_client(
+        app, "requester", "requester-one"
+    )
+
+    response = requester.post(
+        "/api/tickets",
+        json={
+            "title": "Support request",
+            "description": "Testing permissions",
+        },
+    )
+
+    assert response.status_code == 201
+    ticket_id = response.get_json()["id"]
+
+    updates = [
+        ("status", {"status": "in_progress"}),
+        ("priority", {"priority": "critical"}),
+        ("assignment", {"assigned_to": "agent-001"}),
+    ]
+
+    for endpoint, payload in updates:
+        response = requester.patch(
+            f"/api/tickets/{ticket_id}/{endpoint}",
+            json=payload,
+        )
+
+        assert response.status_code == 403
+
+    stored = requester.get(
+        f"/api/tickets/{ticket_id}"
+    ).get_json()
+
+    assert stored["status"] == "open"
+    assert stored["priority"] == "medium"
+    assert stored["assigned_to"] is None
+
+
+def test_agent_can_update_only_assigned_tickets(app):
+    admin = make_ticket_client(app)
+    agent = make_role_client(app, "agent", "agent-001")
+    other = make_role_client(app, "agent", "agent-002")
+
+    response = admin.post(
+        "/api/tickets",
+        json={
+            "title": "Server outage",
+            "description": "Testing agent permissions",
+        },
+    )
+
+    assert response.status_code == 201
+    ticket_id = response.get_json()["id"]
+    url = f"/api/tickets/{ticket_id}"
+
+    assert agent.get(url).status_code == 200
+    assert agent.get("/api/tickets").get_json()["count"] == 1
+
+    assert agent.patch(
+        f"{url}/status",
+        json={"status": "in_progress"},
+    ).status_code == 403
+
+    assert agent.patch(
+        f"{url}/assignment",
+        json={"assigned_to": "agent-001"},
+    ).status_code == 403
+
+    assert admin.patch(
+        f"{url}/assignment",
+        json={"assigned_to": "agent-001"},
+    ).status_code == 200
+
+    assert agent.patch(
+        f"{url}/status",
+        json={"status": "in_progress"},
+    ).status_code == 200
+
+    assert agent.patch(
+        f"{url}/priority",
+        json={"priority": "critical"},
+    ).status_code == 200
+
+    assert other.patch(
+        f"{url}/priority",
+        json={"priority": "low"},
+    ).status_code == 403
+
+    assert other.patch(
+        f"{url}/status",
+        json={"status": "resolved"},
+    ).status_code == 403
+
+    assert admin.patch(
+        f"{url}/assignment",
+        json={"assigned_to": "agent-002"},
+    ).status_code == 200
+
+    assert agent.patch(
+        f"{url}/status",
+        json={"status": "resolved"},
+    ).status_code == 403
+
+    assert other.patch(
+        f"{url}/status",
+        json={"status": "resolved"},
+    ).status_code == 200
+
+
+def test_admin_assignment_requires_active_agent(app):
+    admin = make_ticket_client(app)
+
+    with app.app_context():
+        db = get_db()
+
+        with db:
+            seed_test_user(db, "requester-one", "requester")
+            seed_test_user(db, "disabled-agent", "agent", 0)
+
+    response = admin.post(
+        "/api/tickets",
+        json={
+            "title": "Assignment test",
+            "description": "Validate agent identity",
+        },
+    )
+
+    assert response.status_code == 201
+    ticket_id = response.get_json()["id"]
+    url = f"/api/tickets/{ticket_id}/assignment"
+
+    for user_id in [
+        "unknown-agent",
+        "requester-one",
+        "disabled-agent",
+        "ticket-test-admin",
+    ]:
+        response = admin.patch(
+            url,
+            json={"assigned_to": user_id},
+        )
+
+        assert response.status_code == 400
+
+    assert admin.patch(
+        url,
+        json={"assigned_to": "agent-001"},
+    ).status_code == 200
+
+    assert admin.patch(
+        url,
+        json={"assigned_to": None},
+    ).status_code == 200
+
+
+def test_legacy_ticket_visibility(app):
+    requester = make_role_client(
+        app, "requester", "requester-one"
+    )
+
+    admin = make_ticket_client(app)
+
+    with app.app_context():
+        db = get_db()
+
+        with db:
+            db.execute(
+                """
+                INSERT INTO tickets (id, title, description)
+                VALUES (?, ?, ?)
+                """,
+                ("legacy", "Old ticket", "No recorded owner"),
+            )
+
+    assert requester.get(
+        "/api/tickets/legacy"
+    ).status_code == 404
+
+    assert requester.get(
+        "/api/tickets"
+    ).get_json()["count"] == 0
+
+    assert admin.get(
+        "/api/tickets/legacy"
+    ).status_code == 200
+
+
+def test_ticket_access_revoked_on_logout(app):
+    requester = make_role_client(
+        app, "requester", "requester-one"
+    )
+
+    assert requester.get("/api/tickets").status_code == 200
+    assert requester.post("/api/auth/logout").status_code == 204
+    assert requester.get("/api/tickets").status_code == 401
+
+
+def test_ticket_access_disabled_account(app):
+    requester = make_role_client(
+        app, "requester", "requester-one"
+    )
+
+    with app.app_context():
+        db = get_db()
+
+        with db:
+            db.execute(
+                "UPDATE users SET is_active = 0 WHERE id = ?",
+                ("requester-one",),
+            )
+
+    assert requester.get("/api/tickets").status_code == 401
