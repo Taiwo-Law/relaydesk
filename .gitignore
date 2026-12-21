@@ -12,3 +12,11 @@ __pycache__/
 crash.log
 tfplan
 *.tfplan
+# Local database files
+instance/
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
