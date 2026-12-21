@@ -1,5 +1,6 @@
 """RelayDesk PostgreSQL schema and connections for the local Compose service."""
 
+import os
 import re
 from pathlib import Path
 
@@ -135,9 +136,8 @@ def connect_local_postgres(env_file, *, schema="public"):
 
     # A single schema prevents a missing test table from resolving to public.
     return connect_postgres(
-        host="127.0.0.1",
-        hostaddr="127.0.0.1",
-        port=55432,
+        host=os.getenv("RELAYDESK_POSTGRES_HOST", "127.0.0.1"),
+        port=int(os.getenv("RELAYDESK_POSTGRES_PORT", "55432")),
         dbname=settings["POSTGRES_DB"],
         user=settings["POSTGRES_USER"],
         password=settings["POSTGRES_PASSWORD"],

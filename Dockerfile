@@ -13,7 +13,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt \
     && python -m pip uninstall -y pip
 
-COPY app.py .
+COPY app.py postgres_db.py ./
 
 EXPOSE 5000
 
