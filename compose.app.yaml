@@ -1,0 +1,15 @@
+services:
+  app:
+    build: .
+    image: relaydesk:local
+    environment:
+      RELAYDESK_DB_BACKEND: postgres
+      RELAYDESK_POSTGRES_HOST: db
+      RELAYDESK_POSTGRES_PORT: "5432"
+    volumes:
+      - ./instance/postgres.env:/app/instance/postgres.env:ro
+    ports:
+      - "127.0.0.1:5000:5000"
+    depends_on:
+      db:
+        condition: service_healthy

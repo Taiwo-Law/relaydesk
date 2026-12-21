@@ -39,6 +39,7 @@ jobs:
         run: |
           if git diff --quiet "${{ github.event.before }}" "${{ github.sha }}" -- \
             app.py \
+            postgres_db.py \
             Dockerfile \
             requirements.txt \
             .dockerignore; then
