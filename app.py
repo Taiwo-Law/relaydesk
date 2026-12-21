@@ -1,4 +1,3 @@
-
 import hashlib
 import logging
 import os
@@ -6,6 +5,7 @@ import re
 import secrets
 import sqlite3
 import time
+from contextlib import contextmanager
 from functools import wraps
 from pathlib import Path
 from uuid import uuid4
@@ -23,7 +23,17 @@ DUMMY_PASSWORD_HASH = generate_password_hash(
 
 
 def get_db():
-    if "db" not in g:
+    if "db" in g:
+        return g.db
+
+    if current_app.config["DATABASE_BACKEND"] == "postgres":
+        from postgres_db import connect_local_postgres
+
+        g.db = connect_local_postgres(
+            Path(current_app.instance_path) / "postgres.env",
+            schema=current_app.config["POSTGRES_SCHEMA"],
+        )
+    else:
         database = Path(current_app.config["DATABASE"])
         database.parent.mkdir(parents=True, exist_ok=True)
 
@@ -41,13 +51,44 @@ def close_db(error=None):
         db.close()
 
 
+def execute_query(db, template, parameters):
+    """Format only the driver's marker. Values always go through the driver."""
+    marker = "?" if isinstance(db, sqlite3.Connection) else "%s"
+    return db.execute(template.format(p=marker), parameters)
+
+
+@contextmanager
+def db_transaction(db, *, read_only=False):
+    """Commit on success, roll back on failure, keep the request connection open."""
+    if isinstance(db, sqlite3.Connection):
+        with db:
+            db.execute("BEGIN" if read_only else "BEGIN IMMEDIATE")
+            yield
+    else:
+        with db.transaction():
+            if read_only:
+                # The ticket count and page must describe the same snapshot.
+                db.execute(
+                    "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"
+                )
+            yield
+
+
+def valid_text(value):
+    """PostgreSQL text excludes NUL, and both drivers require encodable Unicode."""
+    return isinstance(value, str) and not re.search(r"[\x00\ud800-\udfff]", value)
+
 
 def init_db():
     db = get_db()
 
-    with db:
-        db.execute("BEGIN IMMEDIATE")
+    if not isinstance(db, sqlite3.Connection):
+        from postgres_db import initialize_postgres
 
+        initialize_postgres(db)
+        return
+
+    with db_transaction(db):
         db.execute("""
             CREATE TABLE IF NOT EXISTS tickets (
                 id TEXT PRIMARY KEY NOT NULL,
@@ -76,7 +117,6 @@ def init_db():
                 )
             """)
 
-
         # Migration: add ticket assignment if it does not exist
         if "assigned_to" not in columns:
             db.execute("""
@@ -103,8 +143,6 @@ def init_db():
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             )
         """)
-
-
 
         # Migration: track ticket ownership
         if "created_by" not in columns:
@@ -140,7 +178,6 @@ def init_db():
                 idx_auth_tokens_expires_at
             ON auth_tokens(expires_at)
         """)
-
 
         # Indexes for ticket filtering and ownership
         db.execute("""
@@ -191,7 +228,6 @@ def init_db():
         """)
 
 
-
 def unauthorized():
     response = jsonify({
         "error": "Authentication required"
@@ -231,7 +267,8 @@ def require_auth(view):
 
         db = get_db()
 
-        user = db.execute(
+        user = execute_query(
+            db,
             """
             SELECT
                 users.id,
@@ -240,8 +277,8 @@ def require_auth(view):
             FROM auth_tokens
             JOIN users
                 ON auth_tokens.user_id = users.id
-            WHERE auth_tokens.token_hash = ?
-                AND auth_tokens.expires_at > ?
+            WHERE auth_tokens.token_hash = {p}
+                AND auth_tokens.expires_at > {p}
                 AND auth_tokens.revoked_at IS NULL
                 AND users.is_active = 1
             """,
@@ -259,8 +296,6 @@ def require_auth(view):
     return wrapped_view
 
 
-
-
 def create_app(test_config=None):
     application = Flask(__name__)
 
@@ -273,8 +308,25 @@ def create_app(test_config=None):
         os.path.join(application.instance_path, "relaydesk.db")
     )
 
+    # Existing SQLite tests and local database paths stay isolated even when
+    # a developer has enabled PostgreSQL in the surrounding shell.
+    testing = test_config and test_config.get("TESTING")
+    application.config["DATABASE_BACKEND"] = (
+        "sqlite" if testing else os.getenv("RELAYDESK_DB_BACKEND", "sqlite")
+    )
+    application.config["POSTGRES_SCHEMA"] = "public"
+
     if test_config is not None:
         application.config.update(test_config)
+
+    backend = application.config["DATABASE_BACKEND"]
+    if backend not in ("sqlite", "postgres"):
+        raise ValueError("RELAYDESK_DB_BACKEND must be sqlite or postgres")
+    if application.testing and backend == "postgres":
+        if not re.fullmatch(
+            r"relaydesk_test_[0-9a-f]{32}", application.config["POSTGRES_SCHEMA"]
+        ):
+            raise ValueError("PostgreSQL tests require an isolated test schema")
 
     application.teardown_appcontext(close_db)
 
@@ -283,6 +335,28 @@ def create_app(test_config=None):
         init_db()
         print("RelayDesk database initialized successfully.")
 
+    @application.cli.command("db-check")
+    def db_check_command():
+        """Confirm the active connection and required columns without reading data."""
+        db = get_db()
+        db.execute(
+            "SELECT id, username, password_hash, role, is_active FROM users LIMIT 0"
+        )
+        db.execute(
+            "SELECT token_hash, user_id, created_at, expires_at, revoked_at "
+            "FROM auth_tokens LIMIT 0"
+        )
+        db.execute(
+            "SELECT id, title, description, status, priority, assigned_to, "
+            "created_by FROM tickets LIMIT 0"
+        )
+        db.execute(
+            "SELECT id, ticket_id, actor_id, action, field, old_value, new_value, "
+            "created_at FROM ticket_audit LIMIT 0"
+        )
+        if backend == "postgres":
+            db.execute("SELECT sequence_id FROM tickets LIMIT 0")
+        click.echo(f"RelayDesk {backend} check passed (4 tables).")
 
     @application.cli.command("create-user")
     @click.option("--username", required=True)
@@ -318,13 +392,14 @@ def create_app(test_config=None):
 
         db = get_db()
 
-        with db:
-            result = db.execute(
+        with db_transaction(db):
+            result = execute_query(
+                db,
                 """
                 INSERT INTO users (
                     id, username, password_hash, role
                 )
-                VALUES (?, ?, ?, ?)
+                VALUES ({p}, {p}, {p}, {p})
                 ON CONFLICT(username) DO NOTHING
                 """,
                 (
@@ -345,7 +420,6 @@ def create_app(test_config=None):
             f"with role '{role}'."
         )
 
-
     log_level = os.getenv("LOG_LEVEL", "INFO").upper()
 
     application.logger.setLevel(
@@ -364,7 +438,6 @@ def create_app(test_config=None):
     def health():
         return jsonify({"status": "healthy"})
 
-
     def record_ticket_audit(
         db,
         ticket_id,
@@ -373,13 +446,14 @@ def create_app(test_config=None):
         old_value=None,
         new_value=None,
     ):
-        db.execute(
+        execute_query(
+            db,
             """
             INSERT INTO ticket_audit (
                 ticket_id, actor_id, action,
                 field, old_value, new_value, created_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            VALUES ({p}, {p}, {p}, {p}, {p}, {p}, {p})
             """,
             (
                 ticket_id,
@@ -392,9 +466,6 @@ def create_app(test_config=None):
             ),
         )
 
-
-
-
     def serialize_ticket(row):
         return {
             field: row[field]
@@ -404,11 +475,13 @@ def create_app(test_config=None):
             )
         }
 
-    def find_ticket(db, ticket_id):
-        return db.execute(
-            "SELECT * FROM tickets WHERE id = ?",
-            (ticket_id,),
-        ).fetchone()
+    def find_ticket(db, ticket_id, *, for_update=False):
+        if not valid_text(ticket_id):
+            return None
+        statement = "SELECT * FROM tickets WHERE id = {p}"
+        if for_update and backend == "postgres":
+            statement += " FOR UPDATE"
+        return execute_query(db, statement, (ticket_id,)).fetchone()
 
     @application.post("/api/tickets")
     @require_auth
@@ -433,7 +506,7 @@ def create_app(test_config=None):
             }), 400
 
         if (
-            not isinstance(title, str)
+            not valid_text(title)
             or not 1 <= len(title.strip()) <= 120
         ):
             return jsonify({
@@ -441,7 +514,7 @@ def create_app(test_config=None):
             }), 400
 
         if (
-            not isinstance(description, str)
+            not valid_text(description)
             or not 1 <= len(description.strip()) <= 2000
         ):
             return jsonify({
@@ -459,14 +532,15 @@ def create_app(test_config=None):
 
         db = get_db()
 
-        with db:
-            db.execute(
+        with db_transaction(db):
+            execute_query(
+                db,
                 """
                 INSERT INTO tickets (
                     id, title, description, status,
                     priority, assigned_to, created_by
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                VALUES ({p}, {p}, {p}, {p}, {p}, {p}, {p})
                 """,
                 (
                     ticket["id"],
@@ -488,7 +562,6 @@ def create_app(test_config=None):
         return jsonify(ticket), 201, {
             "Location": f"/api/tickets/{ticket['id']}"
         }
-
 
     @application.get("/api/tickets")
     @require_auth
@@ -534,10 +607,13 @@ def create_app(test_config=None):
         if assigned_to is not None:
             assigned_to = assigned_to.strip()
 
-            if not 1 <= len(assigned_to) <= 100:
+            if not valid_text(assigned_to) or not 1 <= len(assigned_to) <= 100:
                 return jsonify({
                     "error": "Invalid agent identifier"
                 }), 400
+
+        if not valid_text(search):
+            return jsonify({"error": "Invalid search query"}), 400
 
         if len(search) > 200:
             return jsonify({
@@ -549,27 +625,33 @@ def create_app(test_config=None):
 
         # Enforce requester ownership before applying filters
         if g.auth_user["role"] == "requester":
-            conditions.append("created_by = ?")
+            conditions.append("created_by = {p}")
             parameters.append(g.auth_user["id"])
 
         if status is not None:
-            conditions.append("status = ?")
+            conditions.append("status = {p}")
             parameters.append(status)
 
         if priority is not None:
-            conditions.append("priority = ?")
+            conditions.append("priority = {p}")
             parameters.append(priority)
 
         if assigned_to is not None:
-            conditions.append("assigned_to = ?")
+            conditions.append("assigned_to = {p}")
             parameters.append(assigned_to)
 
         if search:
-            conditions.append(
-                "(instr(lower(title), lower(?)) > 0 "
-                "OR instr(lower(description), lower(?)) > 0)"
-            )
-
+            # Literal substring search. Percent and underscore aren't wildcards.
+            if backend == "postgres":
+                conditions.append(
+                    "(strpos(lower(title), lower({p})) > 0 "
+                    "OR strpos(lower(description), lower({p})) > 0)"
+                )
+            else:
+                conditions.append(
+                    "(instr(lower(title), lower({p})) > 0 "
+                    "OR instr(lower(description), lower({p})) > 0)"
+                )
             parameters.extend([search, search])
 
         where_clause = ""
@@ -579,18 +661,22 @@ def create_app(test_config=None):
 
         db = get_db()
 
-        with db:
-            db.execute("BEGIN")
-
-            total = db.execute(
-                "SELECT COUNT(*) FROM tickets" + where_clause,
+        order_by = (
+            " ORDER BY sequence_id" if backend == "postgres" else " ORDER BY rowid"
+        )
+        with db_transaction(db, read_only=True):
+            total = execute_query(
+                db,
+                "SELECT COUNT(*) AS total FROM tickets" + where_clause,
                 parameters,
-            ).fetchone()[0]
+            ).fetchone()["total"]
 
-            rows = db.execute(
+            rows = execute_query(
+                db,
                 "SELECT * FROM tickets"
                 + where_clause
-                + " ORDER BY rowid LIMIT ? OFFSET ?",
+                + order_by
+                + " LIMIT {p} OFFSET {p}",
                 parameters + [limit, offset],
             ).fetchall()
 
@@ -628,17 +714,16 @@ def create_app(test_config=None):
         role = g.auth_user["role"]
 
         statements = {
-            "status": "UPDATE tickets SET status = ? WHERE id = ?",
-            "priority": "UPDATE tickets SET priority = ? WHERE id = ?",
+            "status": "UPDATE tickets SET status = {p} WHERE id = {p}",
+            "priority": "UPDATE tickets SET priority = {p} WHERE id = {p}",
             "assigned_to": (
-                "UPDATE tickets SET assigned_to = ? WHERE id = ?"
+                "UPDATE tickets SET assigned_to = {p} WHERE id = {p}"
             ),
         }
 
-        with db:
-            db.execute("BEGIN IMMEDIATE")
-
-            ticket = find_ticket(db, ticket_id)
+        with db_transaction(db):
+            # Check the assignment and allowed transition after locking the row.
+            ticket = find_ticket(db, ticket_id, for_update=True)
 
             if ticket is None:
                 return jsonify({
@@ -671,26 +756,26 @@ def create_app(test_config=None):
                     }), 409
 
             if field == "assigned_to" and value is not None:
-                agent = db.execute(
-                    """
+                agent_query = """
                     SELECT id FROM users
-                    WHERE id = ?
+                    WHERE id = {p}
                         AND role = 'agent'
                         AND is_active = 1
-                    """,
-                    (value,),
-                ).fetchone()
+                """
+                if backend == "postgres":
+                    agent_query += " FOR SHARE"
+                agent = execute_query(db, agent_query, (value,)).fetchone()
 
                 if agent is None:
                     return jsonify({
                         "error": "Invalid or inactive support agent"
                     }), 400
 
-
             old_value = ticket[field]
 
             if old_value != value:
-                db.execute(
+                execute_query(
+                    db,
                     statements[field],
                     (value, ticket_id),
                 )
@@ -707,7 +792,6 @@ def create_app(test_config=None):
             updated = serialize_ticket(
                 find_ticket(db, ticket_id)
             )
-
 
         return jsonify(updated), 200
 
@@ -785,7 +869,7 @@ def create_app(test_config=None):
 
         if agent is not None:
             if (
-                not isinstance(agent, str)
+                not valid_text(agent)
                 or not 1 <= len(agent.strip()) <= 100
             ):
                 return jsonify({
@@ -828,11 +912,12 @@ def create_app(test_config=None):
 
         db = get_db()
 
-        user = db.execute(
+        user = execute_query(
+            db,
             """
             SELECT id, username, password_hash, role, is_active
             FROM users
-            WHERE username = ?
+            WHERE username = {p}
             """,
             (username,),
         ).fetchone()
@@ -865,13 +950,14 @@ def create_app(test_config=None):
         created_at = int(time.time())
         expires_at = created_at + TOKEN_LIFETIME_SECONDS
 
-        with db:
-            db.execute(
+        with db_transaction(db):
+            execute_query(
+                db,
                 """
                 INSERT INTO auth_tokens (
                     token_hash, user_id, created_at, expires_at
                 )
-                VALUES (?, ?, ?, ?)
+                VALUES ({p}, {p}, {p}, {p})
                 """,
                 (
                     token_hash,
@@ -913,12 +999,13 @@ def create_app(test_config=None):
     def logout():
         db = get_db()
 
-        with db:
-            db.execute(
+        with db_transaction(db):
+            execute_query(
+                db,
                 """
                 UPDATE auth_tokens
-                SET revoked_at = ?
-                WHERE token_hash = ?
+                SET revoked_at = {p}
+                WHERE token_hash = {p}
                     AND revoked_at IS NULL
                 """,
                 (int(time.time()), g.auth_token_hash),
@@ -927,7 +1014,6 @@ def create_app(test_config=None):
         return "", 204, {
             "Cache-Control": "no-store"
         }
-
 
     @application.get("/api/tickets/<ticket_id>/audit")
     @require_auth
@@ -963,7 +1049,8 @@ def create_app(test_config=None):
                 "error": "Ticket not found"
             }), 404
 
-        rows = db.execute(
+        rows = execute_query(
+            db,
             """
             SELECT
                 ticket_audit.id,
@@ -978,9 +1065,9 @@ def create_app(test_config=None):
             FROM ticket_audit
             JOIN users
                 ON ticket_audit.actor_id = users.id
-            WHERE ticket_audit.ticket_id = ?
+            WHERE ticket_audit.ticket_id = {p}
             ORDER BY ticket_audit.id
-            LIMIT ? OFFSET ?
+            LIMIT {p} OFFSET {p}
             """,
             (ticket_id, limit, offset),
         ).fetchall()
@@ -995,8 +1082,6 @@ def create_app(test_config=None):
         response.headers["Cache-Control"] = "no-store"
 
         return response
-
-
 
     return application
 

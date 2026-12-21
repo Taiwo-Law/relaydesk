@@ -1,28 +1,113 @@
 import hashlib
-import time
+import os
 import sqlite3
-import pytest
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from threading import Barrier
+from uuid import uuid4
 
-from app import create_app, init_db, get_db
+import pytest
 from werkzeug.security import check_password_hash
 
+from app import create_app, db_transaction, execute_query, get_db, init_db
 
-@pytest.fixture
-def app(tmp_path):
-    application = create_app({
+
+BACKENDS = ["sqlite"]
+if os.getenv("RELAYDESK_TEST_POSTGRES") == "1":
+    BACKENDS.append("postgres")
+
+
+@pytest.fixture(params=BACKENDS)
+def app(request, tmp_path):
+    settings = {
         "TESTING": True,
+        "DATABASE_BACKEND": request.param,
         "DATABASE": str(tmp_path / "test.db"),
+    }
+    if request.param == "sqlite":
+        application = create_app(settings)
+        with application.app_context():
+            init_db()
+        yield application
+        return
+
+    # Flask closes its connection at the end of each request. Use a committed
+    # schema per case so independent connections see only that case's data.
+    from psycopg import sql
+    from postgres_db import connect_local_postgres
+
+    schema = f"relaydesk_test_{uuid4().hex}"
+    settings["POSTGRES_SCHEMA"] = schema
+    application = create_app(settings)
+    env_file = Path(application.instance_path) / "postgres.env"
+    identifier = sql.Identifier(schema)
+    with connect_local_postgres(env_file) as control:
+        control.execute(sql.SQL("CREATE SCHEMA {}").format(identifier))
+        try:
+            with application.app_context():
+                db = get_db()
+                active = db.execute("SELECT current_schema() AS name").fetchone()
+                assert active["name"] == schema
+                init_db()
+            yield application
+        finally:
+            control.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(identifier))
+
+
+def restart_app(app):
+    return create_app({
+        "TESTING": True,
+        "DATABASE_BACKEND": app.config["DATABASE_BACKEND"],
+        "DATABASE": app.config["DATABASE"],
+        "POSTGRES_SCHEMA": app.config["POSTGRES_SCHEMA"],
     })
-
-    with application.app_context():
-        init_db()
-
-    return application
 
 
 @pytest.fixture
 def client(app):
     return app.test_client()
+
+
+def test_database_selection(monkeypatch, tmp_path):
+    monkeypatch.delenv("RELAYDESK_DB_BACKEND", raising=False)
+    assert create_app().config["DATABASE_BACKEND"] == "sqlite"
+    monkeypatch.setenv("RELAYDESK_DB_BACKEND", "postgres")
+    assert create_app().config["DATABASE_BACKEND"] == "postgres"
+    isolated = create_app({"TESTING": True, "DATABASE": str(tmp_path / "local.db")})
+    assert isolated.config["DATABASE_BACKEND"] == "sqlite"
+
+
+def test_invalid_database_backend(monkeypatch):
+    monkeypatch.setenv("RELAYDESK_DB_BACKEND", "typo")
+    with pytest.raises(ValueError, match="RELAYDESK_DB_BACKEND"):
+        create_app()
+
+
+def test_postgres_tests_cannot_use_public_schema():
+    with pytest.raises(ValueError, match="isolated test schema"):
+        create_app({"TESTING": True, "DATABASE_BACKEND": "postgres"})
+
+
+def test_database_cli(app, ticket_client, audited_ticket):
+    runner = app.test_cli_runner()
+    assert runner.invoke(args=["init-db"]).exit_code == 0
+    result = runner.invoke(args=["db-check"])
+    assert result.exit_code == 0
+    assert app.config["DATABASE_BACKEND"] in result.output
+    assert ticket_client.get("/api/tickets").get_json()["tickets"] == [audited_ticket]
+
+
+def test_database_connection_lifetime(app):
+    with app.app_context():
+        connection = get_db()
+        assert get_db() is connection
+
+    if app.config["DATABASE_BACKEND"] == "postgres":
+        assert connection.closed
+    else:
+        with pytest.raises(sqlite3.ProgrammingError):
+            connection.execute("SELECT 1")
 
 
 def test_home(client):
@@ -49,12 +134,13 @@ def test_health(client):
 def seed_test_user(db, user_id, role, active=1):
     from app import DUMMY_PASSWORD_HASH
 
-    db.execute(
+    execute_query(
+        db,
         """
         INSERT INTO users (
             id, username, password_hash, role, is_active
         )
-        VALUES (?, ?, ?, ?, ?)
+        VALUES ({p}, {p}, {p}, {p}, {p})
         ON CONFLICT(id) DO NOTHING
         """,
         (user_id, user_id, DUMMY_PASSWORD_HASH, role, active),
@@ -71,15 +157,16 @@ def make_role_client(application, role, user_id):
     with application.app_context():
         db = get_db()
 
-        with db:
+        with db_transaction(db):
             seed_test_user(db, user_id, role)
 
-            db.execute(
+            execute_query(
+                db,
                 """
                 INSERT INTO auth_tokens (
                     token_hash, user_id, created_at, expires_at
                 )
-                VALUES (?, ?, ?, ?)
+                VALUES ({p}, {p}, {p}, {p})
                 """,
                 (token_hash, user_id, now, now + 3600),
             )
@@ -96,7 +183,7 @@ def make_ticket_client(application):
     with application.app_context():
         db = get_db()
 
-        with db:
+        with db_transaction(db):
             seed_test_user(db, "agent-001", "agent")
             seed_test_user(db, "agent-002", "agent")
 
@@ -216,10 +303,7 @@ def test_ticket_persistence(app, ticket_client):
 
     ticket = response.get_json()
 
-    restarted_app = create_app({
-        "TESTING": True,
-        "DATABASE": app.config["DATABASE"],
-    })
+    restarted_app = restart_app(app)
 
     restarted_client = make_ticket_client(restarted_app)
 
@@ -360,10 +444,7 @@ def test_status_persistence(app, ticket_client):
 
     assert response.status_code == 200
 
-    restarted_app = create_app({
-        "TESTING": True,
-        "DATABASE": app.config["DATABASE"],
-    })
+    restarted_app = restart_app(app)
 
     response = make_ticket_client(restarted_app).get(
         f"/api/tickets/{ticket_id}"
@@ -651,10 +732,7 @@ def test_priority_update_persistence(app, ticket_client):
 
     assert response.status_code == 200
 
-    restarted_app = create_app({
-        "TESTING": True,
-        "DATABASE": app.config["DATABASE"],
-    })
+    restarted_app = restart_app(app)
 
     response = make_ticket_client(restarted_app).get(
         f"/api/tickets/{ticket_id}"
@@ -795,10 +873,7 @@ def test_assignment_persistence(app, ticket_client):
 
     assert response.status_code == 200
 
-    restarted_app = create_app({
-        "TESTING": True,
-        "DATABASE": app.config["DATABASE"],
-    })
+    restarted_app = restart_app(app)
 
     response = make_ticket_client(restarted_app).get(
         f"/api/tickets/{ticket_id}"
@@ -869,8 +944,9 @@ def test_create_user_account(app):
     assert password not in result.output
 
     with app.app_context():
-        user = get_db().execute(
-            "SELECT * FROM users WHERE username = ?",
+        user = execute_query(
+            get_db(),
+            "SELECT * FROM users WHERE username = {p}",
             ("test-admin",),
         ).fetchone()
 
@@ -904,8 +980,9 @@ def test_default_user_role(app):
     assert result.exit_code == 0
 
     with app.app_context():
-        user = get_db().execute(
-            "SELECT role FROM users WHERE username = ?",
+        user = execute_query(
+            get_db(),
+            "SELECT role FROM users WHERE username = {p}",
             ("test-requester",),
         ).fetchone()
 
@@ -965,8 +1042,8 @@ def test_invalid_username(app):
 
     with app.app_context():
         count = get_db().execute(
-            "SELECT COUNT(*) FROM users"
-        ).fetchone()[0]
+            "SELECT COUNT(*) AS total FROM users"
+        ).fetchone()["total"]
 
         assert count == 0
 
@@ -988,8 +1065,8 @@ def test_invalid_password_length(app):
 
     with app.app_context():
         count = get_db().execute(
-            "SELECT COUNT(*) FROM users"
-        ).fetchone()[0]
+            "SELECT COUNT(*) AS total FROM users"
+        ).fetchone()["total"]
 
         assert count == 0
 
@@ -1009,8 +1086,8 @@ def test_invalid_user_role(app):
 
     with app.app_context():
         count = get_db().execute(
-            "SELECT COUNT(*) FROM users"
-        ).fetchone()[0]
+            "SELECT COUNT(*) AS total FROM users"
+        ).fetchone()["total"]
 
         assert count == 0
 
@@ -1088,8 +1165,9 @@ def test_login_token_storage(app, client, auth_user):
         assert token["expires_at"] - token["created_at"] == 3600
         assert token["revoked_at"] is None
 
-        user = get_db().execute(
-            "SELECT password_hash FROM users WHERE id = ?",
+        user = execute_query(
+            get_db(),
+            "SELECT password_hash FROM users WHERE id = {p}",
             (token["user_id"],),
         ).fetchone()
 
@@ -1116,8 +1194,8 @@ def test_login_incorrect_password(app, client, auth_user):
 
     with app.app_context():
         count = get_db().execute(
-            "SELECT COUNT(*) FROM auth_tokens"
-        ).fetchone()[0]
+            "SELECT COUNT(*) AS total FROM auth_tokens"
+        ).fetchone()["total"]
 
         assert count == 0
 
@@ -1138,8 +1216,8 @@ def test_login_unknown_user(app, client):
 
     with app.app_context():
         count = get_db().execute(
-            "SELECT COUNT(*) FROM auth_tokens"
-        ).fetchone()[0]
+            "SELECT COUNT(*) AS total FROM auth_tokens"
+        ).fetchone()["total"]
 
         assert count == 0
 
@@ -1147,13 +1225,12 @@ def test_login_unknown_user(app, client):
 def test_login_inactive_user(app, client, auth_user):
     with app.app_context():
         db = get_db()
-
-        db.execute(
-            "UPDATE users SET is_active = 0 WHERE username = ?",
-            (auth_user["username"],),
-        )
-
-        db.commit()
+        with db_transaction(db):
+            execute_query(
+                db,
+                "UPDATE users SET is_active = 0 WHERE username = {p}",
+                (auth_user["username"],),
+            )
 
     response = client.post(
         "/api/auth/login",
@@ -1167,8 +1244,8 @@ def test_login_inactive_user(app, client, auth_user):
 
     with app.app_context():
         count = get_db().execute(
-            "SELECT COUNT(*) FROM auth_tokens"
-        ).fetchone()[0]
+            "SELECT COUNT(*) AS total FROM auth_tokens"
+        ).fetchone()["total"]
 
         assert count == 0
 
@@ -1227,8 +1304,8 @@ def test_login_generates_unique_tokens(app, client, auth_user):
 
     with app.app_context():
         count = get_db().execute(
-            "SELECT COUNT(*) FROM auth_tokens"
-        ).fetchone()[0]
+            "SELECT COUNT(*) AS total FROM auth_tokens"
+        ).fetchone()["total"]
 
         assert count == 2
 
@@ -1313,17 +1390,16 @@ def test_expired_bearer_token(app, client, auth_session):
 
     with app.app_context():
         db = get_db()
-
-        db.execute(
-            """
-            UPDATE auth_tokens
-            SET created_at = ?, expires_at = ?
-            WHERE token_hash = ?
-            """,
-            (now - 3600, now - 1, token_hash),
-        )
-
-        db.commit()
+        with db_transaction(db):
+            execute_query(
+                db,
+                """
+                UPDATE auth_tokens
+                SET created_at = {p}, expires_at = {p}
+                WHERE token_hash = {p}
+                """,
+                (now - 3600, now - 1, token_hash),
+            )
 
     response = client.get(
         "/api/auth/me",
@@ -1340,17 +1416,16 @@ def test_revoked_bearer_token(app, client, auth_session):
 
     with app.app_context():
         db = get_db()
-
-        db.execute(
-            """
-            UPDATE auth_tokens
-            SET revoked_at = ?
-            WHERE token_hash = ?
-            """,
-            (int(time.time()), token_hash),
-        )
-
-        db.commit()
+        with db_transaction(db):
+            execute_query(
+                db,
+                """
+                UPDATE auth_tokens
+                SET revoked_at = {p}
+                WHERE token_hash = {p}
+                """,
+                (int(time.time()), token_hash),
+            )
 
     response = client.get(
         "/api/auth/me",
@@ -1363,13 +1438,12 @@ def test_revoked_bearer_token(app, client, auth_session):
 def test_inactive_user_bearer_token(app, client, auth_session):
     with app.app_context():
         db = get_db()
-
-        db.execute(
-            "UPDATE users SET is_active = 0 WHERE id = ?",
-            (auth_session["user"]["id"],),
-        )
-
-        db.commit()
+        with db_transaction(db):
+            execute_query(
+                db,
+                "UPDATE users SET is_active = 0 WHERE id = {p}",
+                (auth_session["user"]["id"],),
+            )
 
     response = client.get(
         "/api/auth/me",
@@ -1380,10 +1454,7 @@ def test_inactive_user_bearer_token(app, client, auth_session):
 
 
 def test_bearer_token_persistence(app, auth_session):
-    restarted_app = create_app({
-        "TESTING": True,
-        "DATABASE": app.config["DATABASE"],
-    })
+    restarted_app = restart_app(app)
 
     response = restarted_app.test_client().get(
         "/api/auth/me",
@@ -1430,21 +1501,19 @@ def test_logout_revocation_storage(app, client, auth_session):
     ).hexdigest()
 
     with app.app_context():
-        token = get_db().execute(
+        token = execute_query(
+            get_db(),
             """
             SELECT revoked_at
             FROM auth_tokens
-            WHERE token_hash = ?
+            WHERE token_hash = {p}
             """,
             (token_hash,),
         ).fetchone()
 
         assert token["revoked_at"] is not None
 
-    restarted_app = create_app({
-        "TESTING": True,
-        "DATABASE": app.config["DATABASE"],
-    })
+    restarted_app = restart_app(app)
 
     response = restarted_app.test_client().get(
         "/api/auth/me",
@@ -1656,7 +1725,7 @@ def test_admin_assignment_requires_active_agent(app):
     with app.app_context():
         db = get_db()
 
-        with db:
+        with db_transaction(db):
             seed_test_user(db, "requester-one", "requester")
             seed_test_user(db, "disabled-agent", "agent", 0)
 
@@ -1706,11 +1775,12 @@ def test_legacy_ticket_visibility(app):
     with app.app_context():
         db = get_db()
 
-        with db:
-            db.execute(
+        with db_transaction(db):
+            execute_query(
+                db,
                 """
                 INSERT INTO tickets (id, title, description)
-                VALUES (?, ?, ?)
+                VALUES ({p}, {p}, {p})
                 """,
                 ("legacy", "Old ticket", "No recorded owner"),
             )
@@ -1746,9 +1816,10 @@ def test_ticket_access_disabled_account(app):
     with app.app_context():
         db = get_db()
 
-        with db:
-            db.execute(
-                "UPDATE users SET is_active = 0 WHERE id = ?",
+        with db_transaction(db):
+            execute_query(
+                db,
+                "UPDATE users SET is_active = 0 WHERE id = {p}",
                 ("requester-one",),
             )
 
@@ -1855,6 +1926,36 @@ def test_ticket_search(ticket_client, sample_tickets):
             response.get_json()["tickets"][0]["title"]
             == "Printer offline"
         )
+
+
+def test_literal_search(ticket_client, sample_tickets):
+    title = "O'Brien – 12%_? {p} %s"
+    created = ticket_client.post(
+        "/api/tickets", json={"title": title, "description": "Café"}
+    )
+    assert created.status_code == 201
+    for term in ["O'Brien", "%", "_", "?", "{p}", "%s", "Café"]:
+        result = ticket_client.get("/api/tickets", query_string={"q": term})
+        assert result.status_code == 200
+        assert result.headers["X-Total-Count"] == "1"
+        assert result.get_json()["tickets"] == [created.get_json()]
+
+
+def test_unsupported_ticket_text(ticket_client):
+    for bad_text in ["bad\x00value", "bad\ud800value"]:
+        response = ticket_client.post(
+            "/api/tickets", json={"title": bad_text, "description": "Test"}
+        )
+        assert response.status_code == 400
+    assert ticket_client.get("/api/tickets?q=%00").status_code == 400
+    assert ticket_client.get("/api/tickets").get_json()["count"] == 0
+
+
+def test_page_past_end(ticket_client, sample_tickets):
+    result = ticket_client.get("/api/tickets?offset=100")
+    assert result.status_code == 200
+    assert result.headers["X-Total-Count"] == str(len(sample_tickets))
+    assert result.get_json() == {"count": 0, "tickets": []}
 
 
 def test_combined_ticket_filters(
@@ -2148,10 +2249,7 @@ def test_audit_persistence(
         f"{url}/audit"
     ).get_json()
 
-    restarted_app = create_app({
-        "TESTING": True,
-        "DATABASE": app.config["DATABASE"],
-    })
+    restarted_app = restart_app(app)
 
     restarted_client = make_ticket_client(
         restarted_app
@@ -2205,6 +2303,32 @@ def test_audit_pagination(
     ).status_code == 400
 
 
+def test_competing_ticket_updates(app, ticket_client, audited_ticket):
+    """Two requests for the same transition should generate one change event."""
+    url = f"/api/tickets/{audited_ticket['id']}"
+    token = ticket_client.environ_base["HTTP_AUTHORIZATION"]
+    ready = Barrier(2, timeout=10)
+
+    def advance_ticket():
+        client = app.test_client()
+        ready.wait()
+        return client.patch(
+            f"{url}/status",
+            headers={"Authorization": token},
+            json={"status": "in_progress"},
+        ).status_code
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        updates = [pool.submit(advance_ticket) for _ in range(2)]
+        assert [job.result(timeout=20) for job in updates] == [200, 200]
+
+    events = ticket_client.get(f"{url}/audit").get_json()["events"]
+    assert len(events) == 2
+    assert events[1]["field"] == "status"
+    assert events[1]["old_value"] == "open"
+    assert events[1]["new_value"] == "in_progress"
+
+
 def test_audit_transaction_rollback(
     app, ticket_client, audited_ticket
 ):
@@ -2213,16 +2337,28 @@ def test_audit_transaction_rollback(
     with app.app_context():
         db = get_db()
 
-        with db:
-            db.execute("""
-                CREATE TRIGGER reject_audit_insert
-                BEFORE INSERT ON ticket_audit
-                BEGIN
-                    SELECT RAISE(ABORT, 'Audit failure');
-                END
-            """)
+        if app.config["DATABASE_BACKEND"] == "postgres":
+            from psycopg.errors import CheckViolation
 
-    with pytest.raises(sqlite3.IntegrityError):
+            # Reject new audit inserts, leaving the existing audit event intact.
+            error = CheckViolation
+            with db_transaction(db):
+                db.execute("""
+                    ALTER TABLE ticket_audit ADD CONSTRAINT reject_audit_insert
+                    CHECK (false) NOT VALID
+                """)
+        else:
+            error = sqlite3.IntegrityError
+            with db_transaction(db):
+                db.execute("""
+                    CREATE TRIGGER reject_audit_insert
+                    BEFORE INSERT ON ticket_audit
+                    BEGIN
+                        SELECT RAISE(ABORT, 'Audit failure');
+                    END
+                """)
+
+    with pytest.raises(error):
         ticket_client.patch(
             f"/api/tickets/{ticket_id}/priority",
             json={"priority": "critical"},
@@ -2235,7 +2371,7 @@ def test_audit_transaction_rollback(
     assert stored.status_code == 200
     assert stored.get_json()["priority"] == "high"
 
-    with pytest.raises(sqlite3.IntegrityError):
+    with pytest.raises(error):
         ticket_client.post(
             "/api/tickets",
             json={
