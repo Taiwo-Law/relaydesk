@@ -72,6 +72,12 @@ jobs:
           RELAYDESK_DB_BACKEND=postgres python -m flask --app app db-check
           python -m pytest -v -rs
 
+          echo "Creating recovery test data"
+          docker exec relaydesk-postgres psql -U relaydesk_dev -d relaydesk -v ON_ERROR_STOP=1 -c "INSERT INTO tickets (id, title, description) VALUES ('recovery-test', 'Recovery test', 'Automated backup validation')"
+
+          echo "Testing PostgreSQL backup and recovery"
+          python scripts/backup_postgres.py
+
       - name: Set up Terraform
         uses: hashicorp/setup-terraform@v3
         with:
