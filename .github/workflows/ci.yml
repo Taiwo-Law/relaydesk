@@ -55,7 +55,7 @@ jobs:
           cache: "pip"
 
       - name: Install dependencies
-        run: python -m pip install -r requirements-dev.txt
+        run: python -m pip install -r requirements-dev.txt -r requirements-migrations.txt
 
       - name: Run SQLite and PostgreSQL tests
         shell: bash
@@ -67,6 +67,9 @@ jobs:
           chmod 600 instance/postgres.env
           trap 'docker compose -f compose.postgres.yaml down --volumes' EXIT
           docker compose -f compose.postgres.yaml up -d --wait
+          python -m alembic upgrade head
+          python -m alembic current --check-heads
+          RELAYDESK_DB_BACKEND=postgres python -m flask --app app db-check
           python -m pytest -v -rs
 
       - name: Set up Terraform
