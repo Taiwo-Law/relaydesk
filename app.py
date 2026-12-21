@@ -1,4 +1,5 @@
 import hashlib
+import json
 import logging
 import os
 import re
@@ -9,6 +10,10 @@ from contextlib import contextmanager
 from functools import wraps
 from pathlib import Path
 from uuid import uuid4
+
+from prometheus_client import (
+    CollectorRegistry, Counter, Histogram, CONTENT_TYPE_LATEST, generate_latest,
+)
 
 import click
 from flask import Flask, jsonify, request, g, current_app
@@ -335,8 +340,7 @@ def create_app(test_config=None):
         init_db()
         print("RelayDesk database initialized successfully.")
 
-    @application.cli.command("db-check")
-    def db_check_command():
+    def check_database():
         """Confirm the active connection and required columns without reading data."""
         db = get_db()
         db.execute(
@@ -356,6 +360,10 @@ def create_app(test_config=None):
         )
         if backend == "postgres":
             db.execute("SELECT sequence_id FROM tickets LIMIT 0")
+
+    @application.cli.command("db-check")
+    def db_check_command():
+        check_database()
         click.echo(f"RelayDesk {backend} check passed (4 tables).")
 
     @application.cli.command("create-user")
@@ -425,6 +433,62 @@ def create_app(test_config=None):
     application.logger.setLevel(
         getattr(logging, log_level, logging.INFO)
     )
+
+    registry = CollectorRegistry()
+    requests_total = Counter(
+        "relaydesk_http_requests", "Completed HTTP requests",
+        ["method", "route", "status"], registry=registry,
+    )
+    latency = Histogram(
+        "relaydesk_http_request_duration_seconds", "HTTP request duration",
+        ["method", "route"], registry=registry,
+    )
+
+    @application.before_request
+    def start_request():
+        g.request_id = uuid4().hex
+        g.started = time.perf_counter()
+
+    @application.after_request
+    def observe(response):
+        response.headers["X-Request-ID"] = g.request_id
+        route = request.url_rule.rule if request.url_rule else "unmatched"
+        method = request.method
+        if method not in {"GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"}:
+            method = "OTHER"
+        elapsed = time.perf_counter() - g.started
+        if request.endpoint != "metrics":
+            requests_total.labels(method, route, str(response.status_code)).inc()
+            latency.labels(method, route).observe(elapsed)
+        if application.logger.isEnabledFor(logging.INFO):
+            print(json.dumps({
+                "event": "http_request", "timestamp": time.time(),
+                "request_id": g.request_id, "method": method, "route": route,
+                "status": response.status_code, "duration_ms": round(elapsed * 1000, 3),
+            }), flush=True)
+        return response
+
+    @application.get("/ready")
+    def ready():
+        try:
+            check_database()
+        except Exception as exc:
+            application.logger.warning("Readiness failed request_id=%s error_type=%s",
+                                       g.request_id, type(exc).__name__)
+            result = jsonify(status="unavailable")
+            result.status_code = 503
+        else:
+            result = jsonify(status="ready")
+        result.headers["Cache-Control"] = "no-store"
+        return result
+
+    if os.getenv("RELAYDESK_METRICS_ENABLED") == "1":
+        @application.get("/metrics")
+        def metrics():
+            return application.response_class(
+                generate_latest(registry), content_type=CONTENT_TYPE_LATEST,
+                headers={"Cache-Control": "no-store"},
+            )
 
     @application.route("/")
     def home():

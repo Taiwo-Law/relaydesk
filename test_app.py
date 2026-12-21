@@ -2383,3 +2383,53 @@ def test_audit_transaction_rollback(
     assert ticket_client.get(
         "/api/tickets"
     ).get_json()["count"] == 1
+
+
+def test_readiness_available(client):
+    result = client.get("/ready")
+    assert result.status_code == 200
+    assert result.get_json() == {"status": "ready"}
+    assert result.headers["Cache-Control"] == "no-store"
+
+
+def test_readiness_failure_keeps_liveness(client, monkeypatch, caplog):
+    def unavailable():
+        raise RuntimeError("test-secret-value")
+
+    monkeypatch.setattr("app.get_db", unavailable)
+    response = client.get("/ready")
+    assert response.status_code == 503
+    assert response.get_json() == {"status": "unavailable"}
+    assert "test-secret-value" not in caplog.text
+    assert client.get("/health").status_code == 200
+
+
+def test_access_log_redaction(client, capsys):
+    import json
+
+    result = client.get("/not-found-secret?token=query-secret", headers={
+        "Authorization": "Bearer my-secret", "X-Request-ID": "untrusted-id"
+    })
+    line = capsys.readouterr().out.strip().splitlines()[-1]
+    entry = json.loads(line)
+    assert entry["request_id"] == result.headers["X-Request-ID"]
+    assert entry["route"] == "unmatched"
+    assert entry["status"] == 404
+    assert entry["duration_ms"] >= 0
+    assert "secret" not in line and "untrusted-id" not in line
+    assert client.get("/health").headers["X-Request-ID"] != entry["request_id"]
+
+
+def test_metrics_opt_in(monkeypatch):
+    monkeypatch.delenv("RELAYDESK_METRICS_ENABLED", raising=False)
+    assert create_app({"TESTING": True}).test_client().get("/metrics").status_code == 404
+    monkeypatch.setenv("RELAYDESK_METRICS_ENABLED", "1")
+    client = create_app({"TESTING": True}).test_client()
+    client.get("/health")
+    client.get("/api/tickets/private-id?token=private-query")
+    result = client.get("/metrics")
+    assert result.status_code == 200
+    text = result.get_data(as_text=True)
+    assert 'relaydesk_http_requests_total{method="GET",route="/health",status="200"} 1.0' in text
+    assert 'relaydesk_http_request_duration_seconds_count' in text
+    assert "private-id" not in text and "private-query" not in text
