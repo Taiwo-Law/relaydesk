@@ -1,0 +1,30 @@
+services:
+  prometheus:
+    image: prom/prometheus:v3.17.0
+    ports:
+      - "127.0.0.1:9090:9090"
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./monitoring/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - prometheus_data:/prometheus
+  grafana:
+    image: grafana/grafana:13.4.0
+    ports:
+      - "127.0.0.1:3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD__FILE: /run/secrets/grafana_password
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+    secrets:
+      - grafana_password
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./monitoring/datasource.yaml:/etc/grafana/provisioning/datasources/relaydesk.yaml:ro
+      - ./monitoring/provider.yaml:/etc/grafana/provisioning/dashboards/relaydesk.yaml:ro
+      - ./monitoring/relaydesk.json:/etc/relaydesk/relaydesk.json:ro
+secrets:
+  grafana_password:
+    file: "${USERPROFILE:?Set USERPROFILE to your home directory}/.relaydesk/grafana-password"
+volumes:
+  prometheus_data:
+  grafana_data:
