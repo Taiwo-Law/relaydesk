@@ -1,0 +1,4 @@
+services:
+  app:
+    environment:
+      RELAYDESK_METRICS_ENABLED: "1"
