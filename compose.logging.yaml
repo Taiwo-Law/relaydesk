@@ -1,0 +1,49 @@
+services:
+  log-init:
+    image: python:3.14-slim
+    network_mode: none
+    command:
+      - python
+      - -c
+      - |
+        import os
+        os.chmod("/requests", 0o1777)
+        os.chown("/loki", 10001, 10001)
+    volumes:
+      - request_logs:/requests
+      - loki_data:/loki
+  app:
+    depends_on:
+      log-init:
+        condition: service_completed_successfully
+    environment:
+      LOG_LEVEL: INFO
+      RELAYDESK_REQUEST_LOG: /requests/http.jsonl
+    volumes:
+      - request_logs:/requests
+  loki:
+    image: grafana/loki:3.7.11
+    depends_on:
+      log-init:
+        condition: service_completed_successfully
+    command: ["-config.file=/etc/loki/relaydesk.yaml"]
+    volumes:
+      - ./monitoring/loki.yaml:/etc/loki/relaydesk.yaml:ro
+      - loki_data:/loki
+  alloy:
+    image: grafana/alloy:v1.23.0
+    depends_on:
+      - loki
+    command: ["run", "--storage.path=/var/lib/alloy/data", "/etc/alloy/config.alloy"]
+    volumes:
+      - ./monitoring/config.alloy:/etc/alloy/config.alloy:ro
+      - request_logs:/requests:ro
+      - alloy_data:/var/lib/alloy/data
+  grafana:
+    volumes:
+      - ./monitoring/loki-datasource.yaml:/etc/grafana/provisioning/datasources/loki.yaml:ro
+      - ./monitoring/logs.json:/etc/relaydesk/logs.json:ro
+volumes:
+  request_logs:
+  loki_data:
+  alloy_data:

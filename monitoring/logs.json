@@ -1,0 +1,107 @@
+{
+  "title": "RelayDesk request logs",
+  "uid": "relaydesk-logs",
+  "schemaVersion": 39,
+  "version": 1,
+  "time": {
+    "from": "now-15m",
+    "to": "now"
+  },
+  "refresh": "10s",
+  "panels": [
+    {
+      "id": 1,
+      "title": "Requests by status per minute",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 24,
+        "h": 7
+      },
+      "datasource": {
+        "type": "loki",
+        "uid": "relaydesk-loki"
+      },
+      "targets": [
+        {
+          "expr": "sum by (status) (count_over_time({service_name=\"relaydesk\",environment=\"local\"} | json | __error__=\"\" [1m]))",
+          "queryType": "range",
+          "refId": "A",
+          "datasource": {
+            "type": "loki",
+            "uid": "relaydesk-loki"
+          },
+          "legendFormat": "HTTP {{status}}"
+        }
+      ],
+      "options": {}
+    },
+    {
+      "id": 2,
+      "title": "Client and server errors",
+      "type": "logs",
+      "gridPos": {
+        "x": 0,
+        "y": 7,
+        "w": 24,
+        "h": 8
+      },
+      "datasource": {
+        "type": "loki",
+        "uid": "relaydesk-loki"
+      },
+      "targets": [
+        {
+          "expr": "{service_name=\"relaydesk\",environment=\"local\"} | json | status >= 400 | __error__=\"\"",
+          "queryType": "range",
+          "refId": "A",
+          "datasource": {
+            "type": "loki",
+            "uid": "relaydesk-loki"
+          },
+          "legendFormat": "HTTP {{status}}"
+        }
+      ],
+      "options": {
+        "showTime": true,
+        "wrapLogMessage": true,
+        "sortOrder": "Descending",
+        "enableLogDetails": true
+      }
+    },
+    {
+      "id": 3,
+      "title": "Recent requests",
+      "type": "logs",
+      "gridPos": {
+        "x": 0,
+        "y": 15,
+        "w": 24,
+        "h": 13
+      },
+      "datasource": {
+        "type": "loki",
+        "uid": "relaydesk-loki"
+      },
+      "targets": [
+        {
+          "expr": "{service_name=\"relaydesk\",environment=\"local\"}",
+          "queryType": "range",
+          "refId": "A",
+          "datasource": {
+            "type": "loki",
+            "uid": "relaydesk-loki"
+          },
+          "legendFormat": "HTTP {{status}}"
+        }
+      ],
+      "options": {
+        "showTime": true,
+        "wrapLogMessage": true,
+        "sortOrder": "Descending",
+        "enableLogDetails": true
+      }
+    }
+  ]
+}

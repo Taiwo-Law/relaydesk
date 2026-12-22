@@ -1,0 +1,27 @@
+loki.source.file "requests" {
+  targets = [{
+    __path__     = "/requests/http.jsonl",
+    service_name = "relaydesk",
+    environment  = "local",
+  }]
+  forward_to = [loki.process.requests.receiver]
+}
+
+loki.process "requests" {
+  stage.json {
+    expressions = {
+      ts = "timestamp",
+    }
+  }
+  stage.timestamp {
+    source = "ts"
+    format = "Unix"
+  }
+  forward_to = [loki.write.local.receiver]
+}
+
+loki.write "local" {
+  endpoint {
+    url = "http://loki:3100/loki/api/v1/push"
+  }
+}
