@@ -17,6 +17,13 @@ from prometheus_client import (
 )
 
 import click
+from flask import has_request_context
+from opentelemetry import trace
+from opentelemetry.sdk.resources import Resource
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.sampling import ParentBased, ALWAYS_ON
+from opentelemetry.sdk.trace.export import BatchSpanProcessor
+from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 from flask import Flask, jsonify, request, g, current_app
 from werkzeug.security import generate_password_hash, check_password_hash
 
@@ -57,10 +64,50 @@ def close_db(error=None):
         db.close()
 
 
+def configure_tracer(application):
+    provider = application.config.get("TRACE_PROVIDER")
+    if provider is None:
+        endpoint = os.getenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")
+        if not endpoint or application.testing:
+            return None
+        from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+
+        provider = TracerProvider(
+            resource=Resource.create({"service.name": "relaydesk"}),
+            sampler=ParentBased(ALWAYS_ON),
+        )
+        exporter = OTLPSpanExporter(endpoint=endpoint, timeout=3)
+        provider.add_span_processor(BatchSpanProcessor(exporter, schedule_delay_millis=1000))
+    application.extensions["relaydesk_tracing"] = provider
+    return provider.get_tracer("relaydesk")
+
+
+@contextmanager
+def database_span(name):
+    parent = g.get("http_span") if has_request_context() else None
+    if parent is None:
+        yield
+        return
+    system = "postgresql" if current_app.config["DATABASE_BACKEND"] == "postgres" else "sqlite"
+    tracer = current_app.extensions["relaydesk_tracing"].get_tracer("relaydesk")
+    # SQL, parameters and driver exception messages may contain private data.
+    with tracer.start_as_current_span(
+        name, context=trace.set_span_in_context(parent), kind=trace.SpanKind.CLIENT,
+        attributes={"db.system.name": system}, record_exception=False,
+        set_status_on_exception=False,
+    ) as span:
+        try:
+            yield
+        except Exception:
+            span.set_status(trace.StatusCode.ERROR)
+            raise
+
+
 def execute_query(db, template, parameters):
     """Format only the driver's marker. Values always go through the driver."""
     marker = "?" if isinstance(db, sqlite3.Connection) else "%s"
-    return db.execute(template.format(p=marker), parameters)
+    with database_span("db.query"):
+        return db.execute(template.format(p=marker), parameters)
 
 
 @contextmanager
@@ -454,24 +501,56 @@ def create_app(test_config=None):
         ["method", "route"], registry=registry,
     )
 
+    tracer = configure_tracer(application)
+
     @application.before_request
     def start_request():
         g.request_id = uuid4().hex
         g.started = time.perf_counter()
+        route = request.url_rule.rule if request.url_rule else "unmatched"
+        method = request.method if request.method in {
+            "GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"
+        } else "OTHER"
+        g.http_method = method
+        g.http_route = route
+        if tracer is None or request.endpoint == "metrics":
+            return
+        carrier = {"traceparent": request.headers.get("traceparent", "")}
+        g.http_span = tracer.start_span(
+            f"{method} {route}", kind=trace.SpanKind.SERVER,
+            context=TraceContextTextMapPropagator().extract(carrier),
+            attributes={"http.route": route, "http.request.method": method,
+                        "relaydesk.request_id": g.request_id},
+        )
+
+    @application.teardown_request
+    def finish_trace(error):
+        span = g.pop("http_span", None)
+        if span is not None:
+            if error is not None:
+                span.set_status(trace.StatusCode.ERROR)
+            span.end()
 
     @application.after_request
     def observe(response):
         response.headers["X-Request-ID"] = g.request_id
-        route = request.url_rule.rule if request.url_rule else "unmatched"
-        method = request.method
-        if method not in {"GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"}:
-            method = "OTHER"
+        correlation = {}
+        if (span := g.get("http_span")) is not None:
+            span.set_attribute("http.response.status_code", response.status_code)
+            if response.status_code >= 500:
+                span.set_status(trace.StatusCode.ERROR)
+            if span.is_recording():
+                trace_id = trace.format_trace_id(span.get_span_context().trace_id)
+                response.headers["X-Trace-ID"] = trace_id
+                correlation["trace_id"] = trace_id
+        method, route = g.http_method, g.http_route
         elapsed = time.perf_counter() - g.started
         if request.endpoint != "metrics":
             requests_total.labels(method, route, str(response.status_code)).inc()
             latency.labels(method, route).observe(elapsed)
         if application.logger.isEnabledFor(logging.INFO):
             line = json.dumps({
+                **correlation,
                 "event": "http_request", "timestamp": time.time(),
                 "request_id": g.request_id, "method": method, "route": route,
                 "status": response.status_code, "duration_ms": round(elapsed * 1000, 3),
@@ -484,7 +563,8 @@ def create_app(test_config=None):
     @application.get("/ready")
     def ready():
         try:
-            check_database()
+            with database_span("db.readiness"):
+                check_database()
         except Exception as exc:
             application.logger.warning("Readiness failed request_id=%s error_type=%s",
                                        g.request_id, type(exc).__name__)
