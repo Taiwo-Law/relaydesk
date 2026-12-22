@@ -8,6 +8,7 @@ import sqlite3
 import time
 from contextlib import contextmanager
 from functools import wraps
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from uuid import uuid4
 
@@ -434,6 +435,15 @@ def create_app(test_config=None):
         getattr(logging, log_level, logging.INFO)
     )
 
+    # Optional file sink for the single-worker local logging stack.
+    request_log = None
+    if os.getenv("RELAYDESK_REQUEST_LOG"):
+        request_log = logging.Logger("relaydesk.requests")
+        request_log.addHandler(RotatingFileHandler(
+            os.environ["RELAYDESK_REQUEST_LOG"], maxBytes=5 * 1024 * 1024,
+            backupCount=3, encoding="utf-8", delay=True,
+        ))
+
     registry = CollectorRegistry()
     requests_total = Counter(
         "relaydesk_http_requests", "Completed HTTP requests",
@@ -461,11 +471,14 @@ def create_app(test_config=None):
             requests_total.labels(method, route, str(response.status_code)).inc()
             latency.labels(method, route).observe(elapsed)
         if application.logger.isEnabledFor(logging.INFO):
-            print(json.dumps({
+            line = json.dumps({
                 "event": "http_request", "timestamp": time.time(),
                 "request_id": g.request_id, "method": method, "route": route,
                 "status": response.status_code, "duration_ms": round(elapsed * 1000, 3),
-            }), flush=True)
+            })
+            print(line, flush=True)
+            if request_log is not None:
+                request_log.info(line)
         return response
 
     @application.get("/ready")
