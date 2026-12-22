@@ -8,3 +8,7 @@ scrape_configs:
   - job_name: relaydesk
     static_configs:
       - targets: ["app:5000"]
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ["alertmanager:9093"]

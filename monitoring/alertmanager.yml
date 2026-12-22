@@ -1,0 +1,28 @@
+global:
+  smtp_smarthost: mailpit:1025
+  smtp_from: alerts@relaydesk.test
+  # Local capture only. Do not use these SMTP settings for external delivery.
+  smtp_require_tls: false
+route:
+  receiver: local-inbox
+  group_by: [alertname, job, instance]
+  group_wait: 5s
+  group_interval: 10s
+  repeat_interval: 1h
+receivers:
+  - name: local-inbox
+    email_configs:
+      - to: oncall@relaydesk.test
+        send_resolved: true
+        headers:
+          Subject: '[{{ .Status | toUpper }}] {{ .CommonLabels.alertname }}'
+        text: |
+          {{ range .Alerts }}
+          {{ .Labels.instance }} / {{ .Status }}
+          {{ .Annotations.summary }}
+          {{ .Annotations.description }}
+          Started {{ .StartsAt }}
+          {{ if eq .Status "resolved" }}Recovered {{ .EndsAt }}{{ end }}
+          {{ end }}
+          Dashboard at http://127.0.0.1:3000/d/relaydesk-overview/relaydesk-overview
+        html: ''
