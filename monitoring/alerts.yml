@@ -1,0 +1,11 @@
+groups:
+  - name: relaydesk
+    rules:
+      - alert: RelayDeskScrapeDown
+        expr: up{job="relaydesk"} == 0 or absent(up{job="relaydesk"})
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: RelayDesk metrics unavailable for one minute
+          description: Check the app container, Docker network and /metrics endpoint. Check /ready separately for database readiness.
