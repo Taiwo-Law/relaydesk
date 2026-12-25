@@ -1,0 +1,5 @@
+services:
+  credentials:
+    image: ${RD_LAB_BASE:?Run rollback.py}
+  app:
+    image: ${RD_LAB_RELEASE:?Run rollback.py}
