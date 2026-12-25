@@ -1,0 +1,59 @@
+services:
+  db:
+    image: postgres:17
+    env_file: ["${DRILL_ENV:?Run via run.py}"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U relaydesk_dev -d relaydesk"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+  credentials:
+    image: relaydesk:local
+    pull_policy: never
+    network_mode: none
+    user: "0:0"
+    restart: "no"
+    env_file: ["${DRILL_ENV:?Run via run.py}"]
+    volumes:
+      - lab_credentials:/credentials
+    entrypoint: ["python", "-c"]
+    command:
+      - |
+        import os
+        from pathlib import Path
+        keys = ("POSTGRES_DB", "POSTGRES_USER", "POSTGRES_PASSWORD")
+        path = Path("/credentials/postgres.env")
+        temp = path.with_suffix(".tmp")
+        temp.write_text("".join(key + "=" + os.environ[key] + "\n" for key in keys), encoding="ascii")
+        temp.chmod(0o444)
+        temp.replace(path)
+  app:
+    image: relaydesk:local
+    pull_policy: never
+    restart: unless-stopped
+    environment:
+      RELAYDESK_DB_BACKEND: postgres
+      RELAYDESK_POSTGRES_HOST: db
+      RELAYDESK_POSTGRES_PORT: "5432"
+      RELAYDESK_METRICS_ENABLED: "1"
+    volumes:
+      - lab_credentials:/app/instance:ro
+    ports: ["127.0.0.1::5000"]
+    depends_on:
+      credentials:
+        condition: service_completed_successfully
+      db:
+        condition: service_healthy
+  blackbox:
+    image: prom/blackbox-exporter:v0.30.0
+    command: ["--config.file=/etc/blackbox/blackbox.yml"]
+    volumes:
+      - ../monitoring/blackbox.yml:/etc/blackbox/blackbox.yml:ro
+  prometheus:
+    image: prom/prometheus:v3.17.0
+    ports: ["127.0.0.1::9090"]
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ../monitoring/alerts.yml:/etc/prometheus/alerts.yml:ro
+volumes:
+  lab_credentials:
