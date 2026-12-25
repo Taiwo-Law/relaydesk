@@ -92,3 +92,73 @@ jobs:
                   and not any(e["event"] == "failed" for e in events)):
               raise SystemExit("Incomplete recovery evidence. Review the drill logs and JSON artifact.")
           PY
+
+  rollback:
+    name: Verify deployment rollback
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Test rollback controller
+        run: python3 -B resilience/check_rollback.py
+
+      - name: Exercise isolated deployment and rollback
+        id: drill
+        timeout-minutes: 20
+        run: python3 -B resilience/rollback.py
+
+      - name: Save rollback evidence
+        if: always() && steps.drill.outcome != 'skipped'
+        uses: actions/upload-artifact@v7
+        with:
+          name: relaydesk-rollback-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ~/RelayDesk-reports/rdlab*.json
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Verify restored release and publish rollback time
+        if: always() && steps.drill.outcome != 'skipped'
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json, math, os, re
+          from pathlib import Path
+
+          reports = list((Path.home() / "RelayDesk-reports").glob("rdlab*.json"))
+          if len(reports) != 1:
+              raise SystemExit("Expected one rollback report. Check the build and drill logs.")
+          report = json.loads(reports[0].read_text())
+          events = [e for e in report["events"] if e["event"] != "app port changed"]
+          expected = [
+              "starting", "lab schema initialized", "app database check passed",
+              "deploying", "release accepted", "deploying", "release rejected",
+              "rollback verified", "expected rejection and recovery confirmed",
+              "disposable stack removed", "all requested checks passed",
+          ]
+          if [e["event"] for e in events] != expected or events[0]["cases"] != ["rollback"]:
+              raise SystemExit("Incomplete rollback or cleanup. Inspect the JSON artifact.")
+          first, accepted, deployment, rejected, restored = events[3:8]
+          prefix = "relaydesk-lab:" + os.environ["GITHUB_SHA"][:12] + "-" + report["project"]
+          image = accepted["image_id"]
+          if not (
+              first["release"] == accepted["release"] == deployment["previous"]
+              == restored["release"] == prefix + "-candidate"
+              and deployment["release"] == rejected["release"] == prefix + "-fault"
+              and "rollback-drill" in rejected["reason"]
+              and re.fullmatch(r"sha256:[0-9a-f]{64}", image)
+              and image == deployment["previous_id"] == restored["image_id"]
+              and image != first["previous_id"]
+          ):
+              raise SystemExit("Release identity or injected failure did not match.")
+          elapsed = restored["seconds"]
+          if type(elapsed) not in (int, float) or not math.isfinite(elapsed) or elapsed <= 0:
+              raise SystemExit("Invalid rollback duration.")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
+              print("## Deployment rollback verified\n", file=out)
+              print(f"Fault rejection to HTTP recovery took **{elapsed:.3f} seconds**.\n", file=out)
+              print(f"Restored candidate image `{image}`.\n", file=out)
+              print("Monitoring recovered and the disposable stack was removed.", file=out)
+          PY
