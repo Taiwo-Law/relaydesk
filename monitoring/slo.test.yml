@@ -1,0 +1,133 @@
+rule_files:
+- slo.yml
+evaluation_interval: 15s
+tests:
+- interval: 15s
+  input_series:
+  - series: probe_success{job="relaydesk-readiness"}
+    values: 1+0x40
+  - series: relaydesk_http_request_duration_seconds_count{job="relaydesk",route="/api/tickets",method="GET"}
+    values: 0+5x40
+  - series: relaydesk_http_request_duration_seconds_bucket{job="relaydesk",route="/api/tickets",method="GET",le="0.5"}
+    values: 0+5x40
+  - series: relaydesk_http_request_duration_seconds_count{job="relaydesk",route="/ready",method="GET"}
+    values: 0+100x40
+  promql_expr_test:
+  - expr: relaydesk:availability_30d
+    eval_time: 10m
+    exp_samples:
+    - labels: '{__name__="relaydesk:availability_30d"}'
+      value: 1
+  - expr: relaydesk:latency_30d
+    eval_time: 10m
+    exp_samples:
+    - labels: '{__name__="relaydesk:latency_30d"}'
+      value: 1
+  - expr: relaydesk:latency_budget_remaining
+    eval_time: 10m
+    exp_samples:
+    - labels: '{__name__="relaydesk:latency_budget_remaining"}'
+      value: 1
+  - expr: relaydesk:availability_budget_remaining
+    eval_time: 10m
+    exp_samples:
+    - labels: '{__name__="relaydesk:availability_budget_remaining"}'
+      value: 1
+  alert_rule_test:
+  - eval_time: 10m
+    alertname: RelayDeskLatencyFastBurn
+    exp_alerts: []
+- interval: 15s
+  input_series:
+  - series: probe_success{job="relaydesk-readiness"}
+    values: 1+0x40
+  - series: relaydesk_http_request_duration_seconds_count{job="relaydesk",route="/api/tickets",method="GET"}
+    values: 0+0x40
+  - series: relaydesk_http_request_duration_seconds_bucket{job="relaydesk",route="/api/tickets",method="GET",le="0.5"}
+    values: 0+0x40
+  - series: relaydesk_http_request_duration_seconds_count{job="relaydesk",route="/ready",method="GET"}
+    values: 0+100x40
+  promql_expr_test:
+  - expr: relaydesk:latency_30d
+    eval_time: 10m
+    exp_samples: []
+  - expr: relaydesk:latency_budget_remaining
+    eval_time: 10m
+    exp_samples: []
+  - expr: relaydesk:latency_burn_5m
+    eval_time: 10m
+    exp_samples: []
+- interval: 15s
+  input_series:
+  - series: probe_success{job="relaydesk-readiness"}
+    values: 0+0x244
+  - series: relaydesk_http_request_duration_seconds_count{job="relaydesk",route="/api/tickets",method="GET"}
+    values: 0+5x244
+  - series: relaydesk_http_request_duration_seconds_bucket{job="relaydesk",route="/api/tickets",method="GET",le="0.5"}
+    values: 0+0x244
+  - series: relaydesk_http_request_duration_seconds_count{job="relaydesk",route="/ready",method="GET"}
+    values: 0+100x244
+  promql_expr_test:
+  - expr: relaydesk:availability_30d
+    eval_time: 10m
+    exp_samples:
+    - labels: '{__name__="relaydesk:availability_30d"}'
+      value: 0
+  - expr: relaydesk:latency_30d
+    eval_time: 10m
+    exp_samples:
+    - labels: '{__name__="relaydesk:latency_30d"}'
+      value: 0
+  - expr: relaydesk:availability_budget_remaining
+    eval_time: 10m
+    exp_samples:
+    - labels: '{__name__="relaydesk:availability_budget_remaining"}'
+      value: -999
+  - expr: relaydesk:latency_budget_remaining
+    eval_time: 10m
+    exp_samples:
+    - labels: '{__name__="relaydesk:latency_budget_remaining"}'
+      value: -19
+  alert_rule_test:
+  - eval_time: 10m
+    alertname: RelayDeskAvailabilityFastBurn
+    exp_alerts: []
+  - eval_time: 61m
+    alertname: RelayDeskAvailabilityFastBurn
+    exp_alerts:
+    - exp_labels:
+        severity: critical
+      exp_annotations:
+        summary: RelayDesk Availability Fast Burn
+        description: Availability budget burn exceeds 14.4x in both 5m and 1h. Check the RelayDesk reliability dashboard and monitoring/SLO.md.
+  - eval_time: 10m
+    alertname: RelayDeskLatencyFastBurn
+    exp_alerts:
+    - exp_labels:
+        severity: critical
+      exp_annotations:
+        summary: RelayDesk Latency Fast Burn
+        description: Latency budget burn exceeds 14.4x in both 5m and 1h. Check the RelayDesk reliability dashboard and monitoring/SLO.md.
+  - eval_time: 10m
+    alertname: RelayDeskLatencySlowBurn
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+      exp_annotations:
+        summary: RelayDesk Latency Slow Burn
+        description: Latency budget burn exceeds 6x in both 30m and 6h. Check the RelayDesk reliability dashboard and monitoring/SLO.md.
+- interval: 15s
+  input_series: []
+  alert_rule_test:
+  - eval_time: 3m
+    alertname: RelayDeskProbeMissing
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+      exp_annotations:
+        summary: RelayDesk Probe Missing
+        description: Check the blackbox service and Prometheus targets. Missing probe data reduces coverage.
+  promql_expr_test:
+  - expr: relaydesk:availability_30d
+    eval_time: 10m
+    exp_samples: []

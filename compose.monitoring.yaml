@@ -16,6 +16,11 @@ services:
     volumes:
       - ./monitoring/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
       - alertmanager_data:/alertmanager
+  blackbox:
+    image: prom/blackbox-exporter:v0.30.0
+    command: ["--config.file=/etc/blackbox/blackbox.yml"]
+    volumes:
+      - ./monitoring/blackbox.yml:/etc/blackbox/blackbox.yml:ro
   prometheus:
     image: prom/prometheus:v3.17.0
     ports:
@@ -23,6 +28,8 @@ services:
     volumes:
       - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - ./monitoring/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - ./monitoring/slo.yml:/etc/prometheus/slo.yml:ro
+      - ./monitoring/slo.test.yml:/etc/prometheus/slo.test.yml:ro
       - prometheus_data:/prometheus
   grafana:
     image: grafana/grafana:13.4.0
@@ -35,6 +42,7 @@ services:
     secrets:
       - grafana_password
     volumes:
+      - ./monitoring/slo.json:/etc/relaydesk/slo.json:ro
       - grafana_data:/var/lib/grafana
       - ./monitoring/datasource.yaml:/etc/grafana/provisioning/datasources/relaydesk.yaml:ro
       - ./monitoring/provider.yaml:/etc/grafana/provisioning/dashboards/relaydesk.yaml:ro

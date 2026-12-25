@@ -1,0 +1,587 @@
+{
+  "uid": "relaydesk-slo",
+  "title": "RelayDesk reliability",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "30s",
+  "time": {
+    "from": "now-6h",
+    "to": "now"
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Probe coverage \u00b7 30 days",
+      "description": "Observed samples divided by 172,800 expected. Partial coverage means provisional results.",
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 8,
+        "h": 5
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "relaydesk-prom"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "relaydesk:probe_coverage_30d",
+          "instant": true,
+          "range": false,
+          "legendFormat": "Probe coverage \u00b7 30 days",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "relaydesk-prom"
+          }
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "values": false,
+          "fields": ""
+        },
+        "colorMode": "value",
+        "graphMode": "none"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "decimals": 3,
+          "noValue": "No data",
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "blue"
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Ready now \u00b7 1 = yes",
+      "description": "",
+      "gridPos": {
+        "x": 8,
+        "y": 0,
+        "w": 8,
+        "h": 5
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "relaydesk-prom"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "probe_success{job=\"relaydesk-readiness\"}",
+          "instant": true,
+          "range": false,
+          "legendFormat": "Ready now \u00b7 1 = yes",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "relaydesk-prom"
+          }
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "values": false,
+          "fields": ""
+        },
+        "colorMode": "value",
+        "graphMode": "none"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 2,
+          "noValue": "No data",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "red"
+              },
+              {
+                "value": 1,
+                "color": "green"
+              }
+            ]
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "API requests \u00b7 estimated over 30 days",
+      "description": "",
+      "gridPos": {
+        "x": 16,
+        "y": 0,
+        "w": 8,
+        "h": 5
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "relaydesk-prom"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "relaydesk:api_requests_30d",
+          "instant": true,
+          "range": false,
+          "legendFormat": "API requests \u00b7 estimated over 30 days",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "relaydesk-prom"
+          }
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "values": false,
+          "fields": ""
+        },
+        "colorMode": "value",
+        "graphMode": "none"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 2,
+          "noValue": "No data",
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "blue"
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Readiness success \u00b7 target 99.9%",
+      "description": "Rolling 30 days of available samples. No traffic yields no latency score.",
+      "gridPos": {
+        "x": 0,
+        "y": 5,
+        "w": 6,
+        "h": 5
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "relaydesk-prom"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "relaydesk:availability_30d",
+          "instant": true,
+          "range": false,
+          "legendFormat": "Readiness success \u00b7 target 99.9%",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "relaydesk-prom"
+          }
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "values": false,
+          "fields": ""
+        },
+        "colorMode": "value",
+        "graphMode": "none"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "decimals": 3,
+          "noValue": "No data",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "red"
+              },
+              {
+                "value": 0.999,
+                "color": "green"
+              }
+            ]
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 5,
+      "type": "stat",
+      "title": "Availability budget left",
+      "description": "Negative means overspent. Window is provisional until 30 days are observed.",
+      "gridPos": {
+        "x": 6,
+        "y": 5,
+        "w": 6,
+        "h": 5
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "relaydesk-prom"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "relaydesk:availability_budget_remaining",
+          "instant": true,
+          "range": false,
+          "legendFormat": "Availability budget left",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "relaydesk-prom"
+          }
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "values": false,
+          "fields": ""
+        },
+        "colorMode": "value",
+        "graphMode": "none"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "decimals": 3,
+          "noValue": "No data",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "red"
+              },
+              {
+                "value": 0,
+                "color": "green"
+              }
+            ]
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Availability burn rate \u00b7 1\u00d7 is budget pace",
+      "description": "",
+      "gridPos": {
+        "x": 0,
+        "y": 10,
+        "w": 12,
+        "h": 9
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "relaydesk-prom"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "relaydesk:availability_burn_5m",
+          "instant": false,
+          "range": true,
+          "legendFormat": "5m",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "relaydesk-prom"
+          }
+        },
+        {
+          "refId": "B",
+          "expr": "relaydesk:availability_burn_1h",
+          "instant": false,
+          "range": true,
+          "legendFormat": "1h",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "relaydesk-prom"
+          }
+        },
+        {
+          "refId": "C",
+          "expr": "relaydesk:availability_burn_30m",
+          "instant": false,
+          "range": true,
+          "legendFormat": "30m",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "relaydesk-prom"
+          }
+        },
+        {
+          "refId": "D",
+          "expr": "relaydesk:availability_burn_6h",
+          "instant": false,
+          "range": true,
+          "legendFormat": "6h",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "relaydesk-prom"
+          }
+        }
+      ],
+      "options": {},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "suffix:\u00d7",
+          "decimals": 2,
+          "noValue": "No data",
+          "color": {
+            "mode": "palette-classic",
+            "fixedColor": "blue"
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 7,
+      "type": "stat",
+      "title": "API \u2264 500 ms \u00b7 target 95%",
+      "description": "Rolling 30 days of available samples. No traffic yields no latency score.",
+      "gridPos": {
+        "x": 12,
+        "y": 5,
+        "w": 6,
+        "h": 5
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "relaydesk-prom"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "relaydesk:latency_30d",
+          "instant": true,
+          "range": false,
+          "legendFormat": "API \u2264 500 ms \u00b7 target 95%",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "relaydesk-prom"
+          }
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "values": false,
+          "fields": ""
+        },
+        "colorMode": "value",
+        "graphMode": "none"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "decimals": 3,
+          "noValue": "No data",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "red"
+              },
+              {
+                "value": 0.95,
+                "color": "green"
+              }
+            ]
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 8,
+      "type": "stat",
+      "title": "Latency budget left",
+      "description": "Negative means overspent. Window is provisional until 30 days are observed.",
+      "gridPos": {
+        "x": 18,
+        "y": 5,
+        "w": 6,
+        "h": 5
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "relaydesk-prom"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "relaydesk:latency_budget_remaining",
+          "instant": true,
+          "range": false,
+          "legendFormat": "Latency budget left",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "relaydesk-prom"
+          }
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "values": false,
+          "fields": ""
+        },
+        "colorMode": "value",
+        "graphMode": "none"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "decimals": 3,
+          "noValue": "No data",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "red"
+              },
+              {
+                "value": 0,
+                "color": "green"
+              }
+            ]
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "Latency burn rate \u00b7 1\u00d7 is budget pace",
+      "description": "",
+      "gridPos": {
+        "x": 12,
+        "y": 10,
+        "w": 12,
+        "h": 9
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "relaydesk-prom"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "relaydesk:latency_burn_5m",
+          "instant": false,
+          "range": true,
+          "legendFormat": "5m",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "relaydesk-prom"
+          }
+        },
+        {
+          "refId": "B",
+          "expr": "relaydesk:latency_burn_1h",
+          "instant": false,
+          "range": true,
+          "legendFormat": "1h",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "relaydesk-prom"
+          }
+        },
+        {
+          "refId": "C",
+          "expr": "relaydesk:latency_burn_30m",
+          "instant": false,
+          "range": true,
+          "legendFormat": "30m",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "relaydesk-prom"
+          }
+        },
+        {
+          "refId": "D",
+          "expr": "relaydesk:latency_burn_6h",
+          "instant": false,
+          "range": true,
+          "legendFormat": "6h",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "relaydesk-prom"
+          }
+        }
+      ],
+      "options": {},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "suffix:\u00d7",
+          "decimals": 2,
+          "noValue": "No data",
+          "color": {
+            "mode": "palette-classic",
+            "fixedColor": "blue"
+          }
+        },
+        "overrides": []
+      }
+    }
+  ]
+}

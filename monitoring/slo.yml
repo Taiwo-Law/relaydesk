@@ -1,0 +1,84 @@
+groups:
+- name: relaydesk-slo-live
+  interval: 30s
+  rules:
+  - record: relaydesk:availability_burn_5m
+    expr: (1 - (avg(avg_over_time(probe_success{job="relaydesk-readiness"}[5m])))) / 0.001
+  - record: relaydesk:availability_burn_1h
+    expr: (1 - (avg(avg_over_time(probe_success{job="relaydesk-readiness"}[1h])))) / 0.001
+  - record: relaydesk:availability_burn_30m
+    expr: (1 - (avg(avg_over_time(probe_success{job="relaydesk-readiness"}[30m])))) / 0.001
+  - record: relaydesk:availability_burn_6h
+    expr: (1 - (avg(avg_over_time(probe_success{job="relaydesk-readiness"}[6h])))) / 0.001
+  - alert: RelayDeskAvailabilityFastBurn
+    expr: (relaydesk:availability_burn_5m > 14.4) and (relaydesk:availability_burn_1h > 14.4) and (sum(count_over_time(probe_success{job="relaydesk-readiness"}[1h]))
+      >= 216)
+    for: 1m
+    labels:
+      severity: critical
+    annotations:
+      summary: RelayDesk Availability Fast Burn
+      description: Availability budget burn exceeds 14.4x in both 5m and 1h. Check the RelayDesk reliability dashboard and monitoring/SLO.md.
+  - alert: RelayDeskAvailabilitySlowBurn
+    expr: (relaydesk:availability_burn_30m > 6) and (relaydesk:availability_burn_6h > 6) and (sum(count_over_time(probe_success{job="relaydesk-readiness"}[6h]))
+      >= 1296)
+    for: 1m
+    labels:
+      severity: warning
+    annotations:
+      summary: RelayDesk Availability Slow Burn
+      description: Availability budget burn exceeds 6x in both 30m and 6h. Check the RelayDesk reliability dashboard and monitoring/SLO.md.
+  - record: relaydesk:latency_burn_5m
+    expr: (1 - (sum(increase(relaydesk_http_request_duration_seconds_bucket{job="relaydesk",route=~"/api/.+",le="0.5"}[5m])) / (sum(increase(relaydesk_http_request_duration_seconds_count{job="relaydesk",route=~"/api/.+"}[5m]))
+      > 0))) / 0.05
+  - record: relaydesk:latency_burn_1h
+    expr: (1 - (sum(increase(relaydesk_http_request_duration_seconds_bucket{job="relaydesk",route=~"/api/.+",le="0.5"}[1h])) / (sum(increase(relaydesk_http_request_duration_seconds_count{job="relaydesk",route=~"/api/.+"}[1h]))
+      > 0))) / 0.05
+  - record: relaydesk:latency_burn_30m
+    expr: (1 - (sum(increase(relaydesk_http_request_duration_seconds_bucket{job="relaydesk",route=~"/api/.+",le="0.5"}[30m])) / (sum(increase(relaydesk_http_request_duration_seconds_count{job="relaydesk",route=~"/api/.+"}[30m]))
+      > 0))) / 0.05
+  - record: relaydesk:latency_burn_6h
+    expr: (1 - (sum(increase(relaydesk_http_request_duration_seconds_bucket{job="relaydesk",route=~"/api/.+",le="0.5"}[6h])) / (sum(increase(relaydesk_http_request_duration_seconds_count{job="relaydesk",route=~"/api/.+"}[6h]))
+      > 0))) / 0.05
+  - alert: RelayDeskLatencyFastBurn
+    expr: (relaydesk:latency_burn_5m > 14.4) and (relaydesk:latency_burn_1h > 14.4) and (sum(increase(relaydesk_http_request_duration_seconds_count{job="relaydesk",route=~"/api/.+"}[5m]))
+      >= 20)
+    for: 1m
+    labels:
+      severity: critical
+    annotations:
+      summary: RelayDesk Latency Fast Burn
+      description: Latency budget burn exceeds 14.4x in both 5m and 1h. Check the RelayDesk reliability dashboard and monitoring/SLO.md.
+  - alert: RelayDeskLatencySlowBurn
+    expr: (relaydesk:latency_burn_30m > 6) and (relaydesk:latency_burn_6h > 6) and (sum(increase(relaydesk_http_request_duration_seconds_count{job="relaydesk",route=~"/api/.+"}[30m]))
+      >= 20)
+    for: 1m
+    labels:
+      severity: warning
+    annotations:
+      summary: RelayDesk Latency Slow Burn
+      description: Latency budget burn exceeds 6x in both 30m and 6h. Check the RelayDesk reliability dashboard and monitoring/SLO.md.
+  - alert: RelayDeskProbeMissing
+    expr: max(up{job="relaydesk-readiness"} == 0) or max(absent(probe_success{job="relaydesk-readiness"}))
+    for: 1m
+    labels:
+      severity: warning
+    annotations:
+      summary: RelayDesk Probe Missing
+      description: Check the blackbox service and Prometheus targets. Missing probe data reduces coverage.
+- name: relaydesk-slo-window
+  interval: 1m
+  rules:
+  - record: relaydesk:probe_coverage_30d
+    expr: sum(count_over_time(probe_success{job="relaydesk-readiness"}[30d])) / 172800
+  - record: relaydesk:api_requests_30d
+    expr: sum(increase(relaydesk_http_request_duration_seconds_count{job="relaydesk",route=~"/api/.+"}[30d]))
+  - record: relaydesk:availability_30d
+    expr: avg(avg_over_time(probe_success{job="relaydesk-readiness"}[30d]))
+  - record: relaydesk:availability_budget_remaining
+    expr: 1 - (1 - relaydesk:availability_30d) / 0.001
+  - record: relaydesk:latency_30d
+    expr: sum(increase(relaydesk_http_request_duration_seconds_bucket{job="relaydesk",route=~"/api/.+",le="0.5"}[30d])) / (sum(increase(relaydesk_http_request_duration_seconds_count{job="relaydesk",route=~"/api/.+"}[30d]))
+      > 0)
+  - record: relaydesk:latency_budget_remaining
+    expr: 1 - (1 - relaydesk:latency_30d) / 0.05

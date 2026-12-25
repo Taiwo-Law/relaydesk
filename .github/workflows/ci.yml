@@ -1,6 +1,7 @@
 name: RelayDesk CI
 
 on:
+  workflow_dispatch:
   push:
     branches:
       - main
@@ -26,6 +27,19 @@ jobs:
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
+
+      - name: Validate Prometheus configuration and SLO rules
+        shell: bash
+        run: |
+          set -euo pipefail
+          run_promtool() {
+            docker run --rm --network none --entrypoint /bin/promtool \
+              -v "$GITHUB_WORKSPACE/monitoring:/etc/prometheus:ro" \
+              -w /etc/prometheus prom/prometheus:v3.17.0 "$@"
+          }
+          run_promtool check config prometheus.yml
+          run_promtool check rules slo.yml
+          run_promtool test rules slo.test.yml
 
       - name: Scan repository for secrets with Gitleaks
         uses: gitleaks/gitleaks-action@v3
