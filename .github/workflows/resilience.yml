@@ -1,0 +1,94 @@
+name: RelayDesk Resilience
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/resilience.yml'
+      - 'resilience/**'
+      - 'monitoring/alerts.yml'
+      - 'monitoring/blackbox.yml'
+      - 'migrations/**'
+      - 'Dockerfile'
+      - '.dockerignore'
+      - 'requirements*.txt'
+      - '**.py'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/resilience.yml'
+      - 'resilience/**'
+      - 'monitoring/alerts.yml'
+      - 'monitoring/blackbox.yml'
+      - 'migrations/**'
+      - 'Dockerfile'
+      - '.dockerignore'
+      - 'requirements*.txt'
+      - '**.py'
+
+permissions:
+  contents: read
+
+jobs:
+  recovery:
+    name: Verify service recovery
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Check the drill runner
+        run: python3 -B resilience/check_runner.py
+
+      - name: Build local app image
+        run: docker build --tag relaydesk:local .
+
+      - name: Run all four isolated recovery drills
+        id: drills
+        timeout-minutes: 15
+        run: python3 -B resilience/run.py --case all
+
+      - name: Save recovery evidence
+        if: always() && steps.drills.outcome != 'skipped'
+        uses: actions/upload-artifact@v7
+        with:
+          name: relaydesk-recovery-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ~/RelayDesk-reports/rdlab*.json
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Summarize and verify the report
+        if: always() && steps.drills.outcome != 'skipped'
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          reports = list((Path.home() / "RelayDesk-reports").glob("rdlab*.json"))
+          if len(reports) != 1:
+              raise SystemExit("Expected one recovery report. Check the drill output.")
+          events = json.loads(reports[0].read_text())["events"]
+          http = {e["case"]: e["seconds"] for e in events if e["event"] == "HTTP recovered"}
+          passed = {e["case"]: e["monitoring_seconds"] for e in events if e["event"] == "passed"}
+          cases = ("restart", "database", "network", "alert")
+          started = {e["case"] for e in events if e["event"] == "begin"}
+          cleaned = any(e["event"] == "disposable stack removed" for e in events)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
+              print("## RelayDesk recovery drills\n", file=out)
+              print("| Drill | Result | HTTP (s) | Monitoring (s) |", file=out)
+              print("|---|---|---:|---:|", file=out)
+              for case in cases:
+                  status = "Passed" if case in passed else "Incomplete" if case in started else "Skipped"
+                  print(f"| {case} | {status} | {http.get(case, '—')} | {passed.get(case, '—')} |", file=out)
+              print("\nCleanup confirmed" if cleaned else "\nCleanup unconfirmed", file=out)
+              print("\nTimings start at recovery initiation, including the scheduled exit delay for restart.", file=out)
+          if not (set(cases) == set(http) == set(passed) and cleaned and events
+                  and events[-1]["event"] == "all requested checks passed"
+                  and not any(e["event"] == "failed" for e in events)):
+              raise SystemExit("Incomplete recovery evidence. Review the drill logs and JSON artifact.")
+          PY
