@@ -1,4 +1,24 @@
 services:
+  app-credentials:
+    image: python:3.14-slim
+    network_mode: none
+    restart: "no"
+    volumes:
+      - ./instance/postgres.env:/source/postgres.env:ro
+      - app_credentials:/credentials
+    command:
+      - python
+      - -c
+      - |
+        import os
+        from pathlib import Path
+        os.umask(0o077)
+        target = Path("/credentials/postgres.env")
+        temporary = target.with_suffix(".new")
+        temporary.unlink(missing_ok=True)
+        temporary.write_bytes(Path("/source/postgres.env").read_bytes())
+        os.chown(temporary, 10001, 10001)
+        temporary.replace(target)
   app:
     build: .
     image: relaydesk:local
@@ -7,9 +27,13 @@ services:
       RELAYDESK_POSTGRES_HOST: db
       RELAYDESK_POSTGRES_PORT: "5432"
     volumes:
-      - ./instance/postgres.env:/app/instance/postgres.env:ro
+      - app_credentials:/app/instance:ro
     ports:
       - "127.0.0.1:5000:5000"
     depends_on:
+      app-credentials:
+        condition: service_completed_successfully
       db:
         condition: service_healthy
+volumes:
+  app_credentials:

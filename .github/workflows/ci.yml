@@ -143,6 +143,63 @@ jobs:
         if: github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request' || steps.app_changes.outputs.changed == 'true'
         run: docker build -t relaydesk:ci .
 
+      - name: Verify non-root image and SQLite writes
+        if: github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request' || steps.app_changes.outputs.changed == 'true'
+        run: |
+          docker run --rm --network none --entrypoint python relaydesk:ci -c '
+          import os
+          import sqlite3
+          if (os.getuid(), os.getgid()) != (10001, 10001):
+              raise SystemExit("Unexpected application identity")
+          if any(os.access(p, os.W_OK) for p in ("/app", "/app/app.py", "/app/postgres_db.py")):
+              raise SystemExit("Application code must be read-only to the service")
+          with sqlite3.connect("/app/instance/check.db") as db:
+              db.execute("CREATE TABLE check_write (id INTEGER)")
+          '
+
+      - name: Generate CycloneDX SBOM for tested image
+        if: github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request' || steps.app_changes.outputs.changed == 'true'
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          version: 'v0.75.0'
+          scan-type: 'image'
+          image-ref: 'relaydesk:ci'
+          format: 'cyclonedx'
+          output: 'relaydesk.cdx.json'
+          exit-code: '0'
+
+      - name: Validate SBOM and record image identity
+        if: github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request' || steps.app_changes.outputs.changed == 'true'
+        run: |
+          python - <<'PYTHON'
+          import json
+          from pathlib import Path
+          bom = json.loads(Path("relaydesk.cdx.json").read_text())
+          if bom.get("bomFormat") != "CycloneDX" or not bom.get("specVersion"):
+              raise SystemExit("Invalid CycloneDX header")
+          components = bom.get("components", [])
+          names = {entry.get("name", "").lower() for entry in components}
+          if not {"flask", "gunicorn", "psycopg"}.issubset(names):
+              raise SystemExit("Missing runtime components in SBOM")
+          print(f"Validated {len(components)} components")
+          PYTHON
+          docker image inspect --format '{{.Id}}' relaydesk:ci > image-id.txt
+          echo "$GITHUB_SHA" > commit.txt
+          sha256sum relaydesk.cdx.json image-id.txt commit.txt > SHA256SUMS
+
+      - name: Upload image inventory
+        if: github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request' || steps.app_changes.outputs.changed == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: relaydesk-sbom-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            relaydesk.cdx.json
+            image-id.txt
+            commit.txt
+            SHA256SUMS
+          if-no-files-found: error
+          retention-days: 14
+
       - name: Scan Docker image with Trivy
         if: github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request' || steps.app_changes.outputs.changed == 'true'
         uses: aquasecurity/trivy-action@v0.36.0
