@@ -1,5 +1,5 @@
 
-FROM python:3.14-slim
+FROM python:3.15-slim
 
 # Apply the Debian security update for zlib
 RUN apt-get update \
