@@ -27,6 +27,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Validate Prometheus configuration and SLO rules
         shell: bash
@@ -139,11 +140,11 @@ jobs:
           severity: 'HIGH,CRITICAL'
 
       - name: Build Docker image
-        if: github.event_name == 'pull_request' || steps.app_changes.outputs.changed == 'true'
+        if: github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request' || steps.app_changes.outputs.changed == 'true'
         run: docker build -t relaydesk:ci .
 
       - name: Scan Docker image with Trivy
-        if: github.event_name == 'pull_request' || steps.app_changes.outputs.changed == 'true'
+        if: github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request' || steps.app_changes.outputs.changed == 'true'
         uses: aquasecurity/trivy-action@v0.36.0
         with:
           version: 'v0.75.0'
@@ -155,21 +156,21 @@ jobs:
           severity: 'HIGH,CRITICAL'
 
       - name: Start Docker container
-        if: github.event_name == 'pull_request' || steps.app_changes.outputs.changed == 'true'
-        run: docker run -d --name relaydesk-ci -p 5000:5000 relaydesk:ci
+        if: github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request' || steps.app_changes.outputs.changed == 'true'
+        run: docker run -d --name relaydesk-ci -p 127.0.0.1:5000:5000 relaydesk:ci
 
       - name: Smoke test container
-        if: github.event_name == 'pull_request' || steps.app_changes.outputs.changed == 'true'
+        if: github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request' || steps.app_changes.outputs.changed == 'true'
         run: curl --fail --retry 10 --retry-delay 1 --retry-all-errors http://127.0.0.1:5000/health
 
       - name: Show container diagnostics
-        if: always() && (github.event_name == 'pull_request' || steps.app_changes.outputs.changed == 'true')
+        if: always() && (github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request' || steps.app_changes.outputs.changed == 'true')
         run: |
           docker ps -a
           docker logs relaydesk-ci || true
 
       - name: Stop Docker container
-        if: always() && (github.event_name == 'pull_request' || steps.app_changes.outputs.changed == 'true')
+        if: always() && (github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request' || steps.app_changes.outputs.changed == 'true')
         run: docker rm -f relaydesk-ci || true
 
       - name: Save tested Docker image
