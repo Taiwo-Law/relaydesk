@@ -162,3 +162,41 @@ jobs:
               print(f"Restored candidate image `{image}`.\n", file=out)
               print("Monitoring recovered and the disposable stack was removed.", file=out)
           PY
+
+  traffic:
+    name: Verify ${{ matrix.drill }} deployment
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        drill: [bluegreen, canary]
+    env:
+      DRILL: ${{ matrix.drill }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Test traffic controller and report validation
+        run: |
+          python3 -B "resilience/check_${DRILL}.py"
+          python3 -B resilience/check_traffic_report.py
+
+      - name: Exercise live NGINX routing and rollback
+        id: simulation
+        timeout-minutes: 16
+        run: python3 -B "resilience/${DRILL}.py"
+
+      - name: Preserve traffic drill report
+        if: always() && steps.simulation.outcome != 'skipped'
+        uses: actions/upload-artifact@v7
+        with:
+          name: relaydesk-${{ matrix.drill }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ~/RelayDesk-reports/rdlab*.json
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Validate traffic and publish recovery measurements
+        if: always() && steps.simulation.outcome != 'skipped'
+        run: python3 -B resilience/traffic_report.py "$DRILL"
