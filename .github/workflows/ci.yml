@@ -252,7 +252,7 @@ jobs:
 
     steps:
       - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@v6.3.0
+        uses: aws-actions/configure-aws-credentials@v6.3.3
         with:
           role-to-assume: arn:aws:iam::203918848327:role/relaydesk-github-actions-role
           aws-region: ca-central-1
