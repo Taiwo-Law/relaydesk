@@ -15,6 +15,10 @@ RUN pip install --no-cache-dir -r requirements.txt \
 
 COPY app.py postgres_db.py ./
 
+ENV PYTHONDONTWRITEBYTECODE=1 HOME=/app/instance
+RUN install -d -m 0700 -o 10001 -g 10001 /app/instance
+USER 10001:10001
+
 EXPOSE 5000
 
 CMD ["gunicorn", "--bind", "0.0.0.0:5000", "app:app"]

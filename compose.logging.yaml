@@ -7,7 +7,12 @@ services:
       - -c
       - |
         import os
-        os.chmod("/requests", 0o1777)
+        from pathlib import Path
+        os.chown("/requests", 10001, 10001)
+        os.chmod("/requests", 0o755)
+        for log in Path("/requests").glob("http.jsonl*"):
+            if log.is_file() and not log.is_symlink():
+                os.chown(log, 10001, 10001, follow_symlinks=False)
         os.chown("/loki", 10001, 10001)
     volumes:
       - request_logs:/requests
