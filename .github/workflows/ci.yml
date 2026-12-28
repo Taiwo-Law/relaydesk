@@ -2,6 +2,11 @@ name: RelayDesk CI
 
 on:
   workflow_dispatch:
+    inputs:
+      validate_signing:
+        description: "Publish and verify a separate validation tag on main (no latest or ECS)"
+        type: boolean
+        default: false
   push:
     branches:
       - main
@@ -231,11 +236,17 @@ jobs:
         run: docker rm -f relaydesk-ci || true
 
       - name: Save tested Docker image
-        if: github.event_name == 'push' && steps.app_changes.outputs.changed == 'true' && success()
+        if: >-
+          success() && github.ref == 'refs/heads/main' &&
+          ((github.event_name == 'push' && steps.app_changes.outputs.changed == 'true') ||
+           (github.event_name == 'workflow_dispatch' && inputs.validate_signing))
         run: docker save relaydesk:ci -o relaydesk-image.tar
 
       - name: Upload tested Docker image
-        if: github.event_name == 'push' && steps.app_changes.outputs.changed == 'true' && success()
+        if: >-
+          success() && github.ref == 'refs/heads/main' &&
+          ((github.event_name == 'push' && steps.app_changes.outputs.changed == 'true') ||
+           (github.event_name == 'workflow_dispatch' && inputs.validate_signing))
         uses: actions/upload-artifact@v4
         with:
           name: relaydesk-tested-image
@@ -267,16 +278,21 @@ jobs:
   publish:
     name: Publish to GHCR
     needs: test
-    if: github.event_name == 'push' && needs.test.outputs.app_changed == 'true'
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      ((github.event_name == 'push' && needs.test.outputs.app_changed == 'true') ||
+       (github.event_name == 'workflow_dispatch' && inputs.validate_signing))
     runs-on: ubuntu-latest
 
     permissions:
       contents: read
       packages: write
+      id-token: write
+      attestations: write
 
     steps:
       - name: Download tested Docker image
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: relaydesk-tested-image
 
@@ -284,18 +300,80 @@ jobs:
         run: docker load -i relaydesk-image.tar
 
       - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Publish Docker image
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Push tested image and capture registry digest
+        id: image
+        shell: bash
         run: |
-          docker tag relaydesk:ci ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.sha }}
-          docker tag relaydesk:ci ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
-          docker push ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.sha }}
-          docker push ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
+          set -euo pipefail
+          image="$REGISTRY/$IMAGE_NAME"
+          tag="$GITHUB_SHA"
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            tag="validation-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          fi
+          docker tag relaydesk:ci "$image:$tag"
+          docker push "$image:$tag" | tee "$RUNNER_TEMP/push.log"
+          digest=$(awk -v tag="$tag:" '$1 == tag && $2 == "digest:" {print $3}' "$RUNNER_TEMP/push.log")
+          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]] || { echo "::error::Invalid push digest"; exit 1; }
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "ref=$image@$digest" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Sign and verify the image with GitHub OIDC
+        shell: bash
+        env:
+          REF: ${{ steps.image.outputs.ref }}
+        run: |
+          set -euo pipefail
+          cosign sign --yes "$REF"
+          cosign verify "$REF" \
+            --certificate-identity "https://github.com/$GITHUB_REPOSITORY/.github/workflows/ci.yml@refs/heads/main" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com
+
+      - name: Attest build provenance
+        id: provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          subject-digest: ${{ steps.image.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
+
+      - name: Verify provenance for this workflow and commit
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF: ${{ steps.image.outputs.ref }}
+          TAG: ${{ steps.image.outputs.tag }}
+          BUNDLE: ${{ steps.provenance.outputs.bundle-path }}
+        run: |
+          set -euo pipefail
+          gh attestation verify "oci://$REF" --repo "$GITHUB_REPOSITORY" \
+            --bundle "$BUNDLE" --source-digest "$GITHUB_SHA" \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/ci.yml" \
+            --source-ref refs/heads/main
+          printf '### Image signature and provenance verified\n\nTag `%s`\n\nImage `%s`\n' "$TAG" "$REF" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Promote verified image to latest
+        if: github.event_name == 'push'
+        shell: bash
+        env:
+          EXPECTED: ${{ steps.image.outputs.digest }}
+        run: |
+          set -euo pipefail
+          image="$REGISTRY/$IMAGE_NAME"
+          docker tag relaydesk:ci "$image:latest"
+          docker push "$image:latest" | tee "$RUNNER_TEMP/latest.log"
+          actual=$(awk '$1 == "latest:" && $2 == "digest:" {print $3}' "$RUNNER_TEMP/latest.log")
+          [[ "$actual" == "$EXPECTED" ]] || { echo "::error::Latest digest mismatch"; exit 1; }
 
   deploy:
     name: Deploy to AWS
