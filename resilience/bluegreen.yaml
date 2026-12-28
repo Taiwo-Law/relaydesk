@@ -1,0 +1,33 @@
+services:
+  credentials:
+    image: ${RD_BG_IMAGE:?Run bluegreen.py}
+  app:
+    image: ${RD_BG_IMAGE}
+    environment:
+      LAB_COLOR: blue
+    command: ["gunicorn", "--bind", "0.0.0.0:5000", "bg_fixture:app"]
+    volumes:
+      - ./bg_fixture.py:/app/bg_fixture.py:ro
+  green:
+    image: ${RD_BG_IMAGE}
+    pull_policy: never
+    environment:
+      LAB_COLOR: green
+      RELAYDESK_DB_BACKEND: postgres
+      RELAYDESK_POSTGRES_HOST: db
+      RELAYDESK_POSTGRES_PORT: "5432"
+      RELAYDESK_METRICS_ENABLED: "1"
+    command: ["gunicorn", "--bind", "0.0.0.0:5000", "bg_fixture:app"]
+    volumes:
+      - lab_credentials:/app/instance:ro
+      - ./bg_fixture.py:/app/bg_fixture.py:ro
+    ports: ["127.0.0.1::5000"]
+    depends_on:
+      credentials:
+        condition: service_completed_successfully
+      db:
+        condition: service_healthy
+  proxy:
+    image: nginx:alpine
+    ports: ["127.0.0.1::80"]
+    depends_on: [app, green]
